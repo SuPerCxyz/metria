@@ -1,7 +1,10 @@
 // 刷新窗口语义：用于顶栏区分「数据已刷新」与「刷新失败」。
 
+import '../../test-support/setup-dom.js'
+
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import {
   QUERY_CACHE_TTL_MS,
   beginRefreshWindow,
@@ -12,8 +15,121 @@ import {
   markRefreshFailure,
   putQueryCache,
   sharedRequest,
+  useQuery,
 } from './useQuery.js'
 import { api } from '../services/api.js'
+import { invalidateUsageBreakdown, useUsageBreakdown } from './useUsageBreakdown.js'
+
+test('fresh request reuse respects the full key, expiry, manual refresh, and cache clearing', async () => {
+  const key = '/usage/breakdown?dim=model&node_id=A'
+  const otherKey = '/usage/breakdown?dim=model&node_id=B'
+  const requests = []
+  const { result, rerender, unmount } = renderHook(({ current }) =>
+    useQuery(current, async () => {
+      requests.push(current)
+      return { value: current }
+    }, { debounceMs: 0, reuseFresh: true }), { initialProps: { current: key } },
+  )
+  try {
+    await waitFor(() => assert.equal(result.current.data?.value, key))
+    rerender({ current: otherKey })
+    await waitFor(() => assert.equal(result.current.data?.value, otherKey))
+    rerender({ current: key })
+    await waitFor(() => assert.equal(result.current.data?.value, key))
+    assert.deepEqual(requests, [key, otherKey])
+
+    act(() => window.dispatchEvent(new window.CustomEvent('metria:refresh')))
+    await waitFor(() => assert.equal(requests.length, 3))
+    assert.equal(requests.at(-1), key)
+
+    putQueryCache(otherKey, { value: otherKey }, Date.now() - QUERY_CACHE_TTL_MS)
+    rerender({ current: otherKey })
+    await waitFor(() => assert.equal(requests.length, 4))
+    assert.equal(requests.at(-1), otherKey)
+
+    clearQueryCache()
+    rerender({ current: key })
+    await waitFor(() => assert.equal(requests.length, 5))
+    assert.equal(requests.at(-1), key)
+  } finally {
+    unmount()
+    clearQueryCache()
+  }
+})
+
+test('a reused response revalidates at expiry unless refreshed, changed, or unmounted', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  const key = '/usage/breakdown?dim=node'
+  const nextKey = '/usage/breakdown?dim=client'
+  const requests = []
+  const tick = (ms) => act(async () => t.mock.timers.tick(ms))
+  const seed = (key, value) => putQueryCache(key, value, Date.now())
+  seed(key, 'cached')
+  const { result, rerender, unmount } = renderHook(({ current }) =>
+    useQuery(current, async () => {
+      requests.push(current)
+      return 'updated'
+    }, { debounceMs: 0, reuseFresh: true }), { initialProps: { current: key } },
+  )
+
+  await tick(QUERY_CACHE_TTL_MS - 1)
+  assert.equal(result.current.data, 'cached')
+  assert.deepEqual(requests, [])
+  await tick(1)
+  assert.equal(result.current.data, 'updated')
+  assert.deepEqual(requests, [key])
+
+  seed(nextKey, 'second cached')
+  rerender({ current: nextKey })
+  await tick(10)
+  assert.equal(result.current.data, 'second cached')
+  await act(async () => result.current.refresh())
+  await tick(QUERY_CACHE_TTL_MS)
+  assert.deepEqual(requests, [key, nextKey])
+
+  seed(key, 'previous')
+  rerender({ current: key })
+  await tick(10)
+  seed(nextKey, 'current')
+  rerender({ current: nextKey })
+  await tick(QUERY_CACHE_TTL_MS - 1)
+  assert.deepEqual(requests, [key, nextKey])
+  unmount()
+  await tick(1)
+  assert.deepEqual(requests, [key, nextKey])
+  clearQueryCache()
+})
+
+test('repricing evicts only breakdowns and replaces an active older request', async (t) => {
+  const key = '/usage/breakdown?dim=model'
+  const other = '/usage/breakdown?dim=node'
+  let signal
+  let finishOlder
+  const respond = (value) => Response.json({ value })
+  const fetcher = t.mock.method(globalThis, 'fetch', (_url, options) => {
+    if (signal) return Promise.resolve(respond('repriced'))
+    signal = options.signal
+    return new Promise((resolve) => { finishOlder = () => resolve(respond('older')) })
+  })
+  putQueryCache(other, 'older')
+  putQueryCache('unrelated', 'keep')
+  const { result, unmount } = renderHook(() => useUsageBreakdown({}, 'model'))
+  try {
+    await waitFor(() => assert.ok(signal))
+    act(() => invalidateUsageBreakdown())
+    await waitFor(() => assert.equal(result.current.data?.value, 'repriced'))
+    assert.equal(signal.aborted, true)
+    assert.equal(fetcher.mock.callCount(), 2)
+    await act(async () => finishOlder())
+    assert.equal(result.current.error, null)
+    assert.equal(getQueryCache(key).data.value, 'repriced')
+    assert.equal(getQueryCache(other), null)
+    assert.equal(getQueryCache('unrelated').data, 'keep')
+  } finally {
+    unmount()
+    clearQueryCache()
+  }
+})
 
 test('refresh window reports success when no request failed', () => {
   beginRefreshWindow()

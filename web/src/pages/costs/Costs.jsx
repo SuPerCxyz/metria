@@ -10,6 +10,7 @@ import SortableList from '../../components/common/SortableList'
 import { ErrorState, LoadingSkeleton, DataQualityNote } from '../../components/feedback/Feedback'
 import { api, q, usageRangeParams } from '../../services/api'
 import { useQuery } from '../../hooks/useQuery'
+import { useUsageBreakdown } from '../../hooks/useUsageBreakdown'
 import { useTimeRange } from '../../hooks/useTimeRange'
 import { useNodeFilter } from '../../hooks/useNodeFilter'
 import { useNodeNames } from '../../hooks/useNodeNames'
@@ -23,9 +24,9 @@ export default function Costs() {
 
   const overview = useQuery(`overview${q(params)}`, () => api(`/overview${q(params)}`))
   const series = useQuery(`ts${q(params)}`, () => api(`/usage/timeseries${q(params)}`))
-  const byModel = useQuery(`bm${q({ ...params, dim: 'model' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'model' })}`))
-  const byAgent = useQuery(`ba${q({ ...params, dim: 'client' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'client' })}`))
-  const byNode = useQuery(`bn${q({ ...params, dim: 'node' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'node' })}`))
+  const byModel = useUsageBreakdown(params, 'model')
+  const byAgent = useUsageBreakdown(params, 'client')
+  const byNode = useUsageBreakdown(params, 'node')
   const nodeNames = useNodeNames()
 
   const trend = useMemo(() => ({

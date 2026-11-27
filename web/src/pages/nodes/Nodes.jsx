@@ -9,8 +9,9 @@ import StatusBadge from '../../components/common/StatusBadge'
 import FilterBar from '../../components/filters/FilterBar'
 import { ErrorState, LoadingSkeleton } from '../../components/feedback/Feedback'
 import { useToast } from '../../components/feedback/Toast'
-import { api, q, usageRangeParams } from '../../services/api'
+import { api, usageRangeParams } from '../../services/api'
 import { useQuery } from '../../hooks/useQuery'
+import { useUsageBreakdown } from '../../hooks/useUsageBreakdown'
 import { useTimeRange } from '../../hooks/useTimeRange'
 import { useNodeFilter } from '../../hooks/useNodeFilter'
 import { fmtDateTime, fmtTokensShort, fmtUsd, fmtPct100, fmtRelative, fmtAgentAddress, sumTokens, cacheHitRate } from '../../services/format'
@@ -38,7 +39,7 @@ export default function Nodes() {
   const installPath = (id) => `/nodes/${encodeURIComponent(id)}/install?hub_url=${encodeURIComponent(window.location.origin)}`
 
   const query = useQuery('nodes-list', () => api('/nodes'))
-  const usage = useQuery(`nodes-usage${q({ ...params, dim: 'node' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'node' })}`))
+  const usage = useUsageBreakdown(params, 'node')
 
   const usageMap = useMemo(() => {
     const m = new Map()

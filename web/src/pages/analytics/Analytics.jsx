@@ -10,6 +10,7 @@ import Segmented from '../../components/ui/Segmented'
 import { ErrorState, LoadingSkeleton, EmptyState } from '../../components/feedback/Feedback'
 import { api, q, usageRangeParams } from '../../services/api'
 import { useQuery } from '../../hooks/useQuery'
+import { useUsageBreakdown } from '../../hooks/useUsageBreakdown'
 import { useVisibleQuery } from '../../hooks/useVisibleQuery'
 import { latencySeriesEnabled, latencySummaryEnabled } from './latencyQueries'
 import { useTimeRange } from '../../hooks/useTimeRange'
@@ -53,9 +54,9 @@ export default function Analytics() {
 
   const overview = useQuery(`overview${q(scopedParams)}`, () => api(`/overview${q(scopedParams)}`))
   const series = useQuery(`ts${q(scopedParams)}`, () => api(`/usage/timeseries${q(scopedParams)}`))
-  const byModel = useQuery(`breakdown${q({ ...params, dim: 'model' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'model' })}`))
-  const byAgent = useQuery(`bclient${q({ ...params, dim: 'client' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'client' })}`))
-  const byNode = useQuery(`bnode${q({ ...params, dim: 'node' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'node' })}`))
+  const byModel = useUsageBreakdown(params, 'model')
+  const byAgent = useUsageBreakdown(params, 'client')
+  const byNode = useUsageBreakdown(params, 'node')
   const detailSeries = useQuery(
     `detail-ts${q(detailSeriesParams)}`,
     () => api(`/usage/timeseries${q(detailSeriesParams)}`),

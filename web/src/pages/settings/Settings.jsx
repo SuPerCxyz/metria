@@ -11,6 +11,7 @@ import { ErrorState, LoadingSkeleton } from '../../components/feedback/Feedback'
 import { useToast } from '../../components/feedback/Toast'
 import { api, setToken } from '../../services/api'
 import { useQuery } from '../../hooks/useQuery'
+import { invalidateUsageBreakdown } from '../../hooks/useUsageBreakdown'
 import { useAuth } from '../../hooks/useAuth'
 import { fmtBytes, fmtDateTime, fmtUsd } from '../../services/format'
 import { EMPTY_LINK_DRAFT, EMPTY_RULE_DRAFT, PRICE_FIELDS, RULE_SOURCE_FILTERS, filterPricingRules, pricingRuleKind, pricingRuleKindMeta, serializeRuleDraft } from '../../services/pricing'
@@ -198,8 +199,9 @@ export default function Settings() {
   const [searchParams, setSearchParams] = useSearchParams()
   const requestedTab = TAB_KEYS[searchParams.get('tab')] || '模型价格'
   const [tab, setTab] = useState(requestedTab)
-  const rules = useQuery('pricing-rules', () => api('/pricing/rules'))
-  const pricingOptions = useQuery('pricing-options', () => api('/pricing/options'))
+  const showPricing = tab === '模型价格'
+  const rules = useQuery('pricing-rules', () => api('/pricing/rules'), { enabled: showPricing })
+  const pricingOptions = useQuery('pricing-options', () => api('/pricing/options'), { enabled: showPricing })
 
   const [profile, setProfile] = useState(null)
   const [profileDraft, setProfileDraft] = useState({ display_name: '', avatar_text: '', avatar_color: 'indigo' })
@@ -384,7 +386,9 @@ export default function Settings() {
     }
   }
 
-  useEffect(() => { loadCatalogs() }, [])
+  useEffect(() => {
+    if (showPricing) loadCatalogs()
+  }, [showPricing])
 
   const draft = (c) => ({ base_url: c.base_url || '', authentication_type: c.authentication_type || '', enabled: !!c.enabled, ...(drafts[c.id] || {}) })
   const setDraft = (id, patch) => setDrafts((d) => ({ ...d, [id]: { ...(d[id] || {}), ...patch } }))
@@ -407,6 +411,7 @@ export default function Settings() {
     setBusyId(c.id)
     try {
       const j = await api(`/pricing/catalogs/${encodeURIComponent(c.id)}/refresh`, { method: 'POST' })
+      if (j.repriced != null) invalidateUsageBreakdown()
       notify(`同步完成：${j.fetched ? `更新 ${j.rules} 条规则` : '无变化'}` + (j.repriced != null ? `，重新计价 ${j.repriced} 条` : ''))
       await loadCatalogs()
       await pricingOptions.refresh()
@@ -421,6 +426,7 @@ export default function Settings() {
     setRepricing(true)
     try {
       const j = await api('/pricing/reprice', { method: 'POST', body: JSON.stringify({}) })
+      invalidateUsageBreakdown()
       notify(`重新计价完成：${j.repriced} 条调用`)
     } catch (e) {
       notify(`重新计价失败：${e.message}`, 'error')
@@ -451,6 +457,7 @@ export default function Settings() {
       if (applyMode === 'all') {
         try {
           const repriced = await api('/pricing/reprice', { method: 'POST', body: JSON.stringify({}) })
+          invalidateUsageBreakdown()
           notify(`${successMessage}，重新计价 ${repriced.repriced ?? 0} 条调用`)
         } catch (e) {
           notify(`模型价格已保存，但历史重新计价失败：${e.message}`, 'error')
@@ -494,7 +501,7 @@ export default function Settings() {
         <Segmented items={TABS} value={tab} onChange={selectTab} />
       </div>
 
-      {tab === '模型价格' && (
+      {showPricing && (
         <>
           {/* 价格目录（计费模板链接） */}
           <div className="bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-6 mb-6">

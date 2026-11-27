@@ -12,6 +12,7 @@ import Segmented from '../../components/ui/Segmented'
 import { ErrorState, LoadingSkeleton, EmptyState, ArchiveNotice } from '../../components/feedback/Feedback'
 import { api, q, usageRangeParams } from '../../services/api'
 import { useQuery } from '../../hooks/useQuery'
+import { useUsageBreakdown } from '../../hooks/useUsageBreakdown'
 import { useVisibleQuery } from '../../hooks/useVisibleQuery'
 import { useTimeRange } from '../../hooks/useTimeRange'
 import { useNodeFilter } from '../../hooks/useNodeFilter'
@@ -65,8 +66,8 @@ export default function Overview() {
   // 性能查询成本高：所在区域（消息与数据状态）可见后才发起，顶栏手动刷新仍会强制发起
   const performance = useVisibleQuery(`overview-performance${q(overviewParams)}`, () => api(`/usage/performance${q(overviewParams)}`))
   const series = useQuery(`ts${q(seriesParams)}`, () => api(`/usage/timeseries${q(seriesParams)}`))
-  const byDim = useQuery(`breakdown-cost${q({ ...params, dim: 'model' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'model' })}`))
-  const byAgent = useQuery(`breakdown-client${q({ ...params, dim: 'client' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'client' })}`))
+  const byDim = useUsageBreakdown(params, 'model')
+  const byAgent = useUsageBreakdown(params, 'client')
   const dailyRange = useMemo(() => withMinimumSpan(range, DAILY_MIN_SPAN_MS), [range])
   const dailyParams = usageRangeParams(dailyRange, { nodeId, clientId, model })
   const daily = useQuery(`daily${q(dailyParams)}`, () => api(`/usage/daily${q(dailyParams)}`))

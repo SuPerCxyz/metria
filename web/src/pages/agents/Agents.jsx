@@ -6,8 +6,8 @@ import PageHeader from '../../components/common/PageHeader'
 import DataTable from '../../components/tables/DataTable'
 import FilterBar from '../../components/filters/FilterBar'
 import { ErrorState, LoadingSkeleton } from '../../components/feedback/Feedback'
-import { api, q, usageRangeParams } from '../../services/api'
-import { useQuery } from '../../hooks/useQuery'
+import { usageRangeParams } from '../../services/api'
+import { useUsageBreakdown } from '../../hooks/useUsageBreakdown'
 import { useTimeRange } from '../../hooks/useTimeRange'
 import { useNodeFilter } from '../../hooks/useNodeFilter'
 import { fmtTokensShort, fmtUsd, fmtPct100, sumTokens, cacheHitRate } from '../../services/format'
@@ -25,7 +25,7 @@ export default function Agents() {
   const params = usageRangeParams(range, { nodeId, clientId, model })
   const [search, setSearch] = useState('')
 
-  const query = useQuery(`agents${q({ ...params, dim: 'client' })}`, () => api(`/usage/breakdown${q({ ...params, dim: 'client' })}`))
+  const query = useUsageBreakdown(params, 'client')
 
   const filtered = useMemo(() => {
     const list = query.data?.by || []

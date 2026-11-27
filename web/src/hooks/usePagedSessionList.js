@@ -1,10 +1,15 @@
-// 会话明细分页加载：首屏固定 limit，按 next_cursor 追加，按 id 去重。
+// 会话明细分页加载：首批可单独限量，按 next_cursor 追加，按 id 去重。
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../services/api'
 import { markRefreshFailure, sharedRequest } from './useQuery'
 
-export function usePagedSessionList(path, field, limit = 100, fetcher = api) {
+export function usePagedSessionList(path, field, {
+  enabled = true,
+  limit = 100,
+  firstLimit = limit,
+  fetcher = api,
+} = {}) {
   const [items, setItems] = useState([])
   const [total, setTotal] = useState(null)
   const [hasMore, setHasMore] = useState(false)
@@ -16,17 +21,6 @@ export function usePagedSessionList(path, field, limit = 100, fetcher = api) {
   const hasMoreRef = useRef(false)
   const loadingRef = useRef(false)
   const abortRef = useRef(null)
-  const mountedRef = useRef(true)
-
-  // 卸载时取消本组件自己的等待；共享请求的其他消费者仍可拿到结果。
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      abortRef.current?.abort()
-      abortRef.current = null
-    }
-  }, [])
 
   const fetchPage = useCallback(async (nextCursor, replace) => {
     const requestId = requestRef.current + 1
@@ -39,17 +33,17 @@ export function usePagedSessionList(path, field, limit = 100, fetcher = api) {
     if (replace) setLoading(true)
     else setLoadingMore(true)
     try {
-      const params = new URLSearchParams({ limit: String(limit) })
+      const params = new URLSearchParams({ limit: String(replace ? firstLimit : limit) })
       if (nextCursor) params.set('cursor', nextCursor)
       const url = `${path}?${params.toString()}`
       // 走 sharedRequest：计入顶栏刷新窗口的活动计数，并复用同一套请求生命周期。
       // 传入本组件自己的 signal，卸载时只取消自己的等待。
       const data = await sharedRequest(
-        `paged:${path}:${nextCursor || 'first'}:${requestId}`,
+        `paged:${url}:${requestId}`,
         (options) => fetcher(url, options),
         { signal: controller.signal },
       )
-      if (!mountedRef.current || requestRef.current !== requestId) return
+      if (requestRef.current !== requestId) return
       const page = Array.isArray(data?.[field]) ? data[field] : []
       setItems((previous) => {
         if (replace) return page
@@ -62,39 +56,46 @@ export function usePagedSessionList(path, field, limit = 100, fetcher = api) {
       setHasMore(hasMoreRef.current)
       setError(null)
     } catch (e) {
-      if (!mountedRef.current || requestRef.current !== requestId) return
+      if (requestRef.current !== requestId) return
       if (e?.name === 'AbortError') return
       markRefreshFailure()
       setError(e)
     } finally {
-      if (mountedRef.current && requestRef.current === requestId) {
+      if (requestRef.current === requestId) {
         loadingRef.current = false
         setLoading(false)
         setLoadingMore(false)
       }
     }
-  }, [fetcher, field, limit, path])
+  }, [fetcher, field, firstLimit, limit, path])
 
   useEffect(() => {
     cursorRef.current = null
     hasMoreRef.current = false
+    loadingRef.current = false
     setItems([])
     setTotal(null)
     setHasMore(false)
     setError(null)
-    fetchPage(null, true)
-  }, [fetchPage])
+    setLoadingMore(false)
+    if (enabled) fetchPage(null, true)
+    return () => {
+      requestRef.current += 1
+      abortRef.current?.abort()
+    }
+  }, [enabled, fetchPage])
 
   const loadMore = useCallback(() => {
-    if (!hasMoreRef.current || loadingRef.current) return
+    if (!enabled || !hasMoreRef.current || loadingRef.current) return
     fetchPage(cursorRef.current, false)
-  }, [fetchPage])
+  }, [enabled, fetchPage])
 
   const refresh = useCallback(() => {
+    if (!enabled) return
     cursorRef.current = null
     hasMoreRef.current = false
     fetchPage(null, true)
-  }, [fetchPage])
+  }, [enabled, fetchPage])
 
   // 顶栏刷新：重置游标并重新拉第一页；calls/timeline/tools 各自监听自己的路径。
   // 与 session-detail / session-stats 的 useQuery 刷新互不重复（端点不同）。
@@ -104,5 +105,5 @@ export function usePagedSessionList(path, field, limit = 100, fetcher = api) {
     return () => window.removeEventListener('metria:refresh', onRefresh)
   }, [refresh])
 
-  return { items, total, hasMore, loading, loadingMore, error, loadMore, refresh }
+  return { items, total, hasMore, loading: !enabled || loading, loadingMore, error, loadMore, refresh }
 }

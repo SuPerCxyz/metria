@@ -3691,11 +3691,14 @@ fn duration_outliers(
         )
         .unwrap_or(0);
 
+    // 先从时间/时长索引找超阈值的调用，再按客户端分组，避免分组驱动整段读取明细。
     let by_client = range(
         &format!(
             "SELECT client_id, COUNT(*), call_granularity, timing_source
-             FROM model_calls
-             WHERE started_at >= ?1 AND started_at < ?2 AND duration_ms > 21600000 {filter}
+             FROM model_calls WHERE rowid IN (
+                 SELECT rowid FROM model_calls
+                 WHERE started_at >= ?1 AND started_at < ?2 AND duration_ms > 21600000 {filter}
+             )
              GROUP BY client_id, call_granularity, timing_source
              ORDER BY COUNT(*) DESC LIMIT 20"
         ),
@@ -4674,15 +4677,21 @@ fn add_json_number(body: &mut serde_json::Value, key: &str, delta: i64) {
 /// `hourly_rollups` 完整小时 + 两端不完整小时明细补齐 的 CTE（来源名 `rollup_src`）。
 ///
 /// 列名与 `hourly_rollups` 对齐，便于把查询里的 `hourly_rollups` 直接换成 `rollup_src`；
-/// `from_ph`/`to_ph` 指定 from/to 绑定的参数序号（只使用这两个参数）。
+/// `from_ph`/`to_ph` 指定选区参数，`h_from_ph`/`h_to_ph` 指定完整小时闭开区间。
 /// 明细侧无法提供的字段（usage_source/pricing_source、
 /// session/message/tool/turn/subagent 计数）以空串或 0 补齐。
 fn rollup_source_cte(from_ph: u8, to_ph: u8, h_from_ph: u8, h_to_ph: u8) -> String {
-    // 完整小时由 rollup 提供，两端不完整小时与当前小时只扫描明细。这里直接比较
-    // RFC3339 边界（rollup bucket 与 from/to 都使用 +00:00），不再对每行执行
-    // substr/julianday；h_from >= h_to 时 rollup 为空、明细覆盖整个范围。
+    // 两端明细各自做索引范围定位。无完整小时则只读一段原始选区，避免在整点重复。
     format!(
-        r#"WITH rollup_src AS (
+        r#"WITH edge_calls AS (
+            SELECT * FROM model_calls
+            WHERE started_at >= ?{from_ph}
+              AND started_at < CASE WHEN ?{h_from_ph} < ?{h_to_ph} THEN ?{h_from_ph} ELSE ?{to_ph} END
+            UNION ALL
+            SELECT * FROM model_calls
+            WHERE ?{h_from_ph} < ?{h_to_ph}
+              AND started_at >= ?{h_to_ph} AND started_at < ?{to_ph}
+        ), rollup_src AS (
             SELECT bucket, node_id, collector_id, client_id, source_id, project_id, provider, model,
                    usage_source, usage_granularity, pricing_source,
                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
@@ -4698,11 +4707,7 @@ fn rollup_source_cte(from_ph: u8, to_ph: u8, h_from_ph: u8, h_to_ph: u8) -> Stri
                    COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read_tokens,0), COALESCE(cache_write_tokens,0), COALESCE(reasoning_tokens,0),
                    COALESCE(reported_cost_micro_usd,0), COALESCE(calculated_cost_micro_usd,0), COALESCE(estimated_cost_micro_usd,0),
                    0, 1, 0, 0, 0, 0
-            FROM model_calls
-            WHERE started_at >= ?{from_ph} AND started_at < ?{to_ph}
-              AND (?{h_from_ph} >= ?{h_to_ph}
-                   OR started_at < ?{h_from_ph}
-                   OR started_at >= ?{h_to_ph})
+            FROM edge_calls
         ) "#
     )
 }
@@ -5087,17 +5092,55 @@ mod query_optimization_tests {
             rows.filter_map(|r| r.ok()).collect::<Vec<_>>().join("\n")
         };
         assert!(
-            plan.lines().any(|line| {
-                line.contains("SEARCH model_calls USING")
-                    && line.contains("(started_at>? AND started_at<?)")
-            }),
-            "明细边缘窗口应使用 started_at 索引，实际计划: {plan}"
+            plan.lines()
+                .filter(|line| line.contains("SEARCH model_calls USING")
+                    && line.contains("(started_at>? AND started_at<?)"))
+                .count()
+                == 2,
+            "两个明细边缘窗口都应使用 started_at 索引，实际计划: {plan}"
         );
         assert!(!cte.contains("substr(bucket"), "rollup 侧不得再包裹 substr");
         assert!(
             !cte.contains("julianday(bucket)"),
             "rollup 侧不得再包裹 julianday"
         );
+    }
+
+    #[test]
+    fn rollup_cte_without_full_hour_reads_entire_range_once() {
+        let db = test_db("cte-no-full-hour");
+        for (id, started_at) in [
+            ("before", "2026-10-01T00:50:00+00:00"),
+            ("at-hour", "2026-10-01T01:00:00+00:00"),
+            ("after", "2026-10-01T01:05:00+00:00"),
+            ("end", "2026-10-01T01:20:00+00:00"),
+        ] {
+            seed_call(&db, id, started_at, "agent-a", "model-a", 100);
+        }
+
+        let sql = format!(
+            "{}SELECT COUNT(*) FROM rollup_src WHERE model = ?5",
+            rollup_source_cte(1, 2, 3, 4),
+        );
+        for (from, to, count) in [("00:40", "01:20", 3), ("01:01", "01:20", 1)] {
+            let from = ts(&format!("2026-10-01T{from}:00+00:00"));
+            let to = ts(&format!("2026-10-01T{to}:00+00:00"));
+            let result: i64 = db
+                .read_conn()
+                .query_row(
+                    &sql,
+                    params![
+                        from.to_rfc3339(),
+                        to.to_rfc3339(),
+                        crate::perfrollup::ceil_hour(from).to_rfc3339(),
+                        crate::perfrollup::floor_hour(to).to_rfc3339(),
+                        "model-a",
+                    ],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(result, count);
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ export default function NodeDetail() {
   const { range } = useTimeRange()
   const params = rangeParams(range)
 
-  const query = useQuery(`node-detail-${id}`, () => api(`/nodes/${encodeURIComponent(id)}${q(params)}`))
+  const query = useQuery(`node-detail-${id}${q(params)}`, () => api(`/nodes/${encodeURIComponent(id)}${q(params)}`))
   const series = useQuery(`node-ts-${id}${q(params)}`, () => api(`/usage/timeseries${q({ ...params, node_id: id })}`))
 
   const trend = useMemo(() => ({

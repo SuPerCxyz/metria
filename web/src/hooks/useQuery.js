@@ -23,8 +23,14 @@ export function putQueryCache(key, data, now = Date.now()) {
   }
 }
 
-export function clearQueryCache() {
-  queryCache.clear()
+export function clearQueryCache(prefix) {
+  if (prefix === undefined) {
+    queryCache.clear()
+    return
+  }
+  for (const key of queryCache.keys()) {
+    if (key.startsWith(prefix)) queryCache.delete(key)
+  }
 }
 
 export function isQueryCacheFresh(entry, now = Date.now()) {
@@ -154,7 +160,7 @@ export function useQueryActivity() {
   return count
 }
 
-export function useQuery(key, fetcher, { enabled = true, debounceMs = QUERY_DEBOUNCE_MS } = {}) {
+export function useQuery(key, fetcher, { enabled = true, debounceMs = QUERY_DEBOUNCE_MS, reuseFresh = false } = {}) {
   const initial = getQueryCache(key)
   const [data, setData] = useState(initial?.data ?? null)
   const [loading, setLoading] = useState(!initial)
@@ -165,7 +171,7 @@ export function useQuery(key, fetcher, { enabled = true, debounceMs = QUERY_DEBO
   const runRef = useRef(null)
   const refreshTimerRef = useRef(null)
   const controllerRef = useRef(null)
-  const debounceTimerRef = useRef(null)
+  const loadTimerRef = useRef(null)
   const firstRunRef = useRef(true)
 
   keyRef.current = key
@@ -178,28 +184,36 @@ export function useQuery(key, fetcher, { enabled = true, debounceMs = QUERY_DEBO
       return
     }
     const force = options?.force === true
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current)
-      debounceTimerRef.current = null
+    if (loadTimerRef.current !== null) {
+      window.clearTimeout(loadTimerRef.current)
+      loadTimerRef.current = null
     }
     controllerRef.current?.abort()
-    const controller = new AbortController()
-    controllerRef.current = controller
     const keyAtRun = keyRef.current
+    setError(null)
 
     if (!force) {
       const cached = getQueryCache(keyAtRun)
       if (cached) {
         setData(cached.data)
-        setLoading(!isQueryCacheFresh(cached))
+        const now = Date.now()
+        const fresh = isQueryCacheFresh(cached, now)
+        setLoading(!fresh)
+        if (reuseFresh && fresh) {
+          loadTimerRef.current = window.setTimeout(() => {
+            loadTimerRef.current = null
+            if (keyRef.current === keyAtRun) runRef.current?.()
+          }, cached.updatedAt + QUERY_CACHE_TTL_MS - now)
+          return
+        }
       } else {
         setLoading(true)
       }
     } else {
       setLoading(true)
     }
-    setError(null)
-
+    const controller = new AbortController()
+    controllerRef.current = controller
     sharedRequest(keyAtRun, fetcherRef.current, { force, signal: controller.signal })
       .then((d) => {
         if (controller.signal.aborted || keyRef.current !== keyAtRun) return
@@ -213,7 +227,7 @@ export function useQuery(key, fetcher, { enabled = true, debounceMs = QUERY_DEBO
         setError(e)
         setLoading(false)
       })
-  }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [key, reuseFresh])
 
   runRef.current = run
 
@@ -228,14 +242,13 @@ export function useQuery(key, fetcher, { enabled = true, debounceMs = QUERY_DEBO
     setLoading(!cached || !isQueryCacheFresh(cached))
     const delay = firstRunRef.current ? 0 : Math.max(0, debounceMs)
     firstRunRef.current = false
-    const timer = window.setTimeout(() => {
-      debounceTimerRef.current = null
+    loadTimerRef.current = window.setTimeout(() => {
+      loadTimerRef.current = null
       run()
     }, delay)
-    debounceTimerRef.current = timer
     return () => {
-      window.clearTimeout(timer)
-      debounceTimerRef.current = null
+      if (loadTimerRef.current !== null) window.clearTimeout(loadTimerRef.current)
+      loadTimerRef.current = null
       controllerRef.current?.abort()
     }
   }, [key, enabled, debounceMs, run])

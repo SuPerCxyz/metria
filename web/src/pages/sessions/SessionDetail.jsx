@@ -14,6 +14,7 @@ import { useQuery } from '../../hooks/useQuery'
 import { useTimeRange } from '../../hooks/useTimeRange'
 import { useNodeNames } from '../../hooks/useNodeNames'
 import { usePagedSessionList } from '../../hooks/usePagedSessionList'
+import { useVisibleActivation, useVisibleQuery } from '../../hooks/useVisibleQuery'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { buildSessionTrend } from './sessionTrend'
 import { trendViewState } from './trendState'
@@ -30,14 +31,18 @@ export default function SessionDetail() {
   const navigate = useNavigate()
   const { range } = useTimeRange()
   const [trendTab, setTrendTab] = useState('tokens')
+  const path = `/sessions/${encodeURIComponent(id)}`
 
-  const query = useQuery(`session-detail-${id}`, () => api(`/sessions/${encodeURIComponent(id)}`))
-  const calls = usePagedSessionList(`/sessions/${encodeURIComponent(id)}/calls`, 'calls')
-  const timeline = usePagedSessionList(`/sessions/${encodeURIComponent(id)}/timeline`, 'messages')
-  const tools = usePagedSessionList(`/sessions/${encodeURIComponent(id)}/tools`, 'tools')
-  const stats = useQuery(`session-stats-${id}`, () => api(`/sessions/${encodeURIComponent(id)}/stats`))
-  const subagents = useQuery(`session-subagents-${id}`, () => api(`/sessions/${encodeURIComponent(id)}/subagents`))
+  const query = useQuery(`session-detail-${id}`, () => api(path))
+  const stats = useQuery(`session-stats-${id}`, () => api(`${path}/stats`))
   const nodeNames = useNodeNames()
+  const timelineSection = useVisibleActivation(id)
+  const callsSection = useVisibleActivation(id)
+  const toolsSection = useVisibleActivation(id)
+  const timeline = usePagedSessionList(`${path}/timeline`, 'messages', { enabled: timelineSection.ready, firstLimit: 25 })
+  const calls = usePagedSessionList(`${path}/calls`, 'calls', { enabled: callsSection.ready })
+  const tools = usePagedSessionList(`${path}/tools`, 'tools', { enabled: toolsSection.ready })
+  const subagents = useVisibleQuery(`session-subagents-${id}`, () => api(`${path}/subagents`), { scope: id })
 
   const callList = calls.items
   const messageList = timeline.items
@@ -97,7 +102,7 @@ export default function SessionDetail() {
 
 
   if (query.error) return <ErrorState error={query.error} onRetry={query.refresh} />
-  if (query.loading) return <LoadingSkeleton rows={8} />
+  if (query.loading || (query.data?.session?.id && query.data.session.id !== id)) return <LoadingSkeleton rows={8} />
   const s = query.data?.session || {}
 
   return (
@@ -181,66 +186,77 @@ export default function SessionDetail() {
         </div>
       </div>
 
-      <ConversationTimeline query={timeline} messages={messageList} total={timeline.total} hasMore={timeline.hasMore} loadingMore={timeline.loadingMore} onLoadMore={timeline.loadMore} />
+      <ConversationTimeline sectionRef={timelineSection.ref} query={timeline} messages={messageList} total={timeline.total} hasMore={timeline.hasMore} loadingMore={timeline.loadingMore} onLoadMore={timeline.loadMore} />
 
-      {subagentRelations.length > 0 && (
-        <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-6">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-lg font-bold text-gray-800 dark:text-gray-100">子 Agent 使用情况</h2>
+      <div ref={subagents.ref} className="min-h-px">
+        {subagents.ready && (subagents.loading || subagents.error || subagentRelations.length > 0) && (
+          <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-6">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-lg font-bold text-gray-800 dark:text-gray-100">子 Agent 使用情况</h2>
+              {subagentTotals?.children > 0 && (
+                <span className="text-sm tabular-nums text-gray-500 dark:text-gray-400">
+                  {subagentTotals.children} 个子会话 · {Number(subagentTotals.model_calls ?? 0).toLocaleString()} 次调用 · {fmtTokensShort(sumTokens(subagentTotals))} Token
+                  {subagentTotals.cost_micro_usd != null ? ` · ${fmtUsd(subagentTotals.cost_micro_usd)}` : ' · 费用不可用'}
+                </span>
+              )}
+            </div>
+            {subagents.loading && !subagents.data && <LoadingSkeleton rows={3} />}
+            {subagents.error && <ErrorState error={subagents.error} onRetry={subagents.refresh} />}
             {subagentTotals?.children > 0 && (
-              <span className="text-sm tabular-nums text-gray-500 dark:text-gray-400">
-                {subagentTotals.children} 个子会话 · {Number(subagentTotals.model_calls ?? 0).toLocaleString()} 次调用 · {fmtTokensShort(sumTokens(subagentTotals))} Token
-                {subagentTotals.cost_micro_usd != null ? ` · ${fmtUsd(subagentTotals.cost_micro_usd)}` : ' · 费用不可用'}
-              </span>
+              <DataTable columns={childColumns} data={subagentChildren} pageSize={8} onRowClick={(r) => navigate(`/sessions/${encodeURIComponent(r.id)}`)} />
+            )}
+            {subagentRelations.length > 0 && !subagentTotals?.children && (
+              <p className="text-sm text-gray-500 dark:text-gray-400">
+                关联的 {subagentRelations.length} 个子 Agent 未单独采集（用量已并入本会话）。
+              </p>
             )}
           </div>
-          {subagentTotals?.children > 0 ? (
-            <DataTable columns={childColumns} data={subagentChildren} pageSize={8} onRowClick={(r) => navigate(`/sessions/${encodeURIComponent(r.id)}`)} />
-          ) : (
-            <p className="text-sm text-gray-500 dark:text-gray-400">
-              关联的 {subagentRelations.length} 个子 Agent 未单独采集（用量已并入本会话）。
-            </p>
-          )}
-        </div>
-      )}
+        )}
+      </div>
 
-      <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-4">
+      <div ref={callsSection.ref} className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2 p-2">
           <h2 className="text-lg font-bold text-gray-800 dark:text-gray-100">模型调用列表</h2>
           <span className="text-xs tabular-nums text-gray-400 dark:text-gray-500">
             已加载 {callList.length.toLocaleString()} / {calls.total != null ? calls.total.toLocaleString() : '—'} 次调用
           </span>
         </div>
+        {calls.loading && callList.length === 0 && <LoadingSkeleton rows={4} />}
         {calls.error && <ErrorState error={calls.error} onRetry={calls.refresh} />}
-        <DataTable columns={callColumns} data={callList} pageSize={12} onRowClick={(r) => navigate(`/calls/${encodeURIComponent(r.id)}`, { state: { from: `/sessions/${encodeURIComponent(id)}` } })} />
+        {((!calls.loading && !calls.error) || callList.length > 0) && (
+          <DataTable columns={callColumns} data={callList} pageSize={12} onRowClick={(r) => navigate(`/calls/${encodeURIComponent(r.id)}`, { state: { from: path } })} />
+        )}
         {calls.hasMore && (
           <div className="flex justify-center p-3">
-            <button type="button" onClick={calls.loadMore} disabled={calls.loadingMore} className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-700/40">
+            <button type="button" onClick={calls.loadMore} disabled={calls.loading || calls.loadingMore} className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-700/40">
               {calls.loadingMore ? '加载中…' : '加载更多调用'}
             </button>
           </div>
         )}
       </div>
 
-      {(toolList.length > 0 || tools.total > 0) && (
-        <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 p-2">
-            <h2 className="text-lg font-bold text-gray-800 dark:text-gray-100">工具调用</h2>
-            <span className="text-xs tabular-nums text-gray-400 dark:text-gray-500">
-              已加载 {toolList.length.toLocaleString()} / {tools.total != null ? tools.total.toLocaleString() : '—'} 次工具
-            </span>
-          </div>
-          {tools.error && <ErrorState error={tools.error} onRetry={tools.refresh} />}
-          <DataTable columns={toolColumns} data={toolList} pageSize={10} />
-          {tools.hasMore && (
-            <div className="flex justify-center p-3">
-              <button type="button" onClick={tools.loadMore} disabled={tools.loadingMore} className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-700/40">
-                {tools.loadingMore ? '加载中…' : '加载更多工具'}
-              </button>
+      <div ref={toolsSection.ref} className="min-h-px">
+        {toolsSection.ready && (tools.loading || tools.error || toolList.length > 0 || tools.total > 0) && (
+          <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2">
+              <h2 className="text-lg font-bold text-gray-800 dark:text-gray-100">工具调用</h2>
+              <span className="text-xs tabular-nums text-gray-400 dark:text-gray-500">
+                已加载 {toolList.length.toLocaleString()} / {tools.total != null ? tools.total.toLocaleString() : '—'} 次工具
+              </span>
             </div>
-          )}
-        </div>
-      )}
+            {tools.loading && toolList.length === 0 && <LoadingSkeleton rows={3} />}
+            {tools.error && <ErrorState error={tools.error} onRetry={tools.refresh} />}
+            {((!tools.loading && !tools.error) || toolList.length > 0) && <DataTable columns={toolColumns} data={toolList} pageSize={10} />}
+            {tools.hasMore && (
+              <div className="flex justify-center p-3">
+                <button type="button" onClick={tools.loadMore} disabled={tools.loading || tools.loadingMore} className="rounded-lg border border-gray-200 px-4 py-2 text-sm text-gray-600 hover:bg-gray-50 disabled:opacity-50 dark:border-gray-700 dark:text-gray-300 dark:hover:bg-gray-700/40">
+                  {tools.loadingMore ? '加载中…' : '加载更多工具'}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {(stats.data?.error_count ?? 0) > 0 && (
         <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-red-200 dark:border-red-800/60 p-6">
@@ -305,7 +321,7 @@ function ContextItem({ label, value }) {
   )
 }
 
-function ConversationTimeline({ query, messages, total, hasMore, loadingMore, onLoadMore }) {
+function ConversationTimeline({ sectionRef, query, messages, total, hasMore, loadingMore, onLoadMore }) {
   const parentRef = useRef(null)
   const sentinelRef = useRef(null)
   const virtualizer = useVirtualizer({
@@ -325,10 +341,10 @@ function ConversationTimeline({ query, messages, total, hasMore, loadingMore, on
     }, { root: parentRef.current, rootMargin: '200px' })
     observer.observe(sentinel)
     return () => observer.disconnect()
-  }, [hasMore, onLoadMore])
+  }, [hasMore, onLoadMore, query.error, query.loading])
 
   return (
-    <div className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-5">
+    <div ref={sectionRef} className="mt-4 bg-white dark:bg-gray-800 shadow-xs rounded-2xl border border-gray-200 dark:border-gray-700/60 p-5">
       <div className="flex items-center justify-between gap-3 mb-4">
         <div>
           <h2 className="text-lg font-bold text-gray-800 dark:text-gray-100">对话列表</h2>

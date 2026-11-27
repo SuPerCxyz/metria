@@ -4,45 +4,51 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useQuery } from './useQuery'
 
+const PAGE_SCOPE = Symbol('page')
+
+export function useVisibleActivation(scope = PAGE_SCOPE) {
+  const [container, setContainer] = useState(null)
+  const [activeScope, setActiveScope] = useState(null)
+  const ready = activeScope === scope
+  const ref = useCallback(setContainer, [])
+
+  useEffect(() => {
+    if (ready || !container) return undefined
+    if (typeof IntersectionObserver === 'undefined') {
+      setActiveScope(scope)
+      return undefined
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setActiveScope(scope)
+    })
+    observer.observe(container)
+    return () => observer.disconnect()
+  }, [container, ready, scope])
+
+  // 尚未启用的查询在下一次渲染首次请求，已启用的查询由自己的刷新监听处理。
+  useEffect(() => {
+    setActiveScope((current) => current === scope ? current : null)
+    const onRefresh = () => setActiveScope(scope)
+    window.addEventListener('metria:refresh', onRefresh)
+    return () => window.removeEventListener('metria:refresh', onRefresh)
+  }, [scope])
+
+  return { ref, ready }
+}
+
 /**
  * 用法：`const perf = useVisibleQuery(key, fetcher)`，再把 `perf.ref` 挂到
  * 所在区域的容器元素上；data / loading / error / refresh 与 useQuery 一致。
  * 未激活时 loading 恒为 true，避免把「还没请求」误报成「已加载的空数据」。
  */
-export function useVisibleQuery(key, fetcher, { enabled = true } = {}) {
-  const [container, setContainer] = useState(null)
-  const [activated, setActivated] = useState(false)
-
-  // 稳定的回调 ref：仅在元素挂载/卸载时触发，容器条件渲染（如标签页切换）也能接上。
-  const ref = useCallback((node) => { setContainer(node) }, [])
-
-  // 首次进入视口即激活；环境不支持 IntersectionObserver 时退化为立即请求，宁可多发也不缺数据。
-  useEffect(() => {
-    if (activated || !container) return undefined
-    if (typeof IntersectionObserver === 'undefined') {
-      setActivated(true)
-      return undefined
-    }
-    const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) setActivated(true)
-    })
-    observer.observe(container)
-    return () => observer.disconnect()
-  }, [container, activated])
-
-  // 顶栏手动刷新越过可见性门控：先置为已激活，再由 useQuery 的 enabled 效果发起请求；
-  // useQuery 自身的刷新监听在事件发生时看到 enabled 仍为 false 会跳过，避免双发。
-  useEffect(() => {
-    const onRefresh = () => setActivated(true)
-    window.addEventListener('metria:refresh', onRefresh)
-    return () => window.removeEventListener('metria:refresh', onRefresh)
-  }, [])
-
-  const query = useQuery(key, fetcher, { enabled: activated && enabled })
+export function useVisibleQuery(key, fetcher, { enabled = true, scope } = {}) {
+  const activation = useVisibleActivation(scope)
+  const ready = activation.ready && enabled
+  const query = useQuery(key, fetcher, { enabled: ready })
   return {
     ...query,
-    ref,
-    ready: activated && enabled,
-    loading: activated && enabled ? query.loading : true,
+    ref: activation.ref,
+    ready,
+    loading: !ready || query.loading,
   }
 }
