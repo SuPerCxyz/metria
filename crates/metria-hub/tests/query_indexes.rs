@@ -265,19 +265,23 @@ fn query_plans_use_new_indexes() {
              WHERE mc.started_at >= '2026-01-01T00:00:00Z'
                AND mc.started_at < '2026-02-01T00:00:00Z'
                AND mc.client_id IS NOT NULL AND mc.client_id != ''
-             UNION ALL
+             UNION
              SELECT ue.client_id AS id FROM usage_events ue
              WHERE ue.timestamp >= '2026-01-01T00:00:00Z'
                AND ue.timestamp < '2026-02-01T00:00:00Z'
                AND ue.client_id IS NOT NULL AND ue.client_id != ''
-         ) GROUP BY id",
+         )",
     );
     assert!(
-        filter_fallback.contains("idx_calls_time"),
+        filter_fallback.lines().any(|line| {
+            line.contains("SEARCH mc USING") && line.contains("(started_at>? AND started_at<?)")
+        }),
         "filter-options calls 回退应命中时间索引: {filter_fallback}"
     );
     assert!(
-        filter_fallback.contains("idx_usage_time"),
+        filter_fallback.lines().any(|line| {
+            line.contains("SEARCH ue USING") && line.contains("(timestamp>? AND timestamp<?)")
+        }),
         "filter-options usage 回退应命中时间索引: {filter_fallback}"
     );
 }

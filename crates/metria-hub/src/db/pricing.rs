@@ -148,7 +148,12 @@ impl HubDb {
 
     /// 加载启用的全部价格规则（user + catalog）。
     pub fn load_all_rules(&self) -> Vec<metria_core::model::PricingRule> {
-        let c = self.conn();
+        Self::load_all_rules_from(&self.conn())
+    }
+
+    pub(crate) fn load_all_rules_from(
+        c: &metria_storage::rusqlite::Connection,
+    ) -> Vec<metria_core::model::PricingRule> {
         let mut out = Vec::new();
         if let Ok(mut stmt) = c.prepare(
             "SELECT id, snapshot_id, source, channel, provider_pattern, model_pattern, client_pattern, input_price, output_price, cache_read_price, cache_write_price, reasoning_price, request_price, priority, enabled, effective_from, effective_to, metadata FROM pricing_rules WHERE enabled = 1",

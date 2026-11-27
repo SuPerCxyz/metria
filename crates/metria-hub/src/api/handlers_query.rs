@@ -2,7 +2,7 @@
 //!
 //! 作为 `api` 模块的子模块，通过 `crate::api::*` 复用类型与工具函数。
 
-use crate::perfrollup::{ceil_hour, floor_hour};
+use crate::perfrollup::{ceil_hour, floor_hour, PerfHour};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -10,6 +10,7 @@ use axum::Json;
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use metria_storage::rusqlite::{params, params_from_iter, types::Value as SqlValue};
+use metria_storage::StorageError;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -180,7 +181,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         let perf_agg: Option<crate::perfrollup::PerfHour> =
             match crate::perfrollup::fast_aggregate(&st.db, from, to, &call_filter) {
                 Ok(Some(agg)) => Some(agg),
-                Ok(None) => crate::perfrollup::scan_calls(
+                Ok(None) => crate::perfrollup::scan_call_performance(
                     &st.db, from, to, &call_filter, &call_fargs,
                 )
                 .ok(),
@@ -493,14 +494,11 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
             .unwrap_or(serde_json::Value::Null);
         body["freshness"] = freshness_summary(&c, &p);
         // S3.9：缓存读取节省费用 = 范围内各模型 cache_read_tokens × 匹配规则的缓存读取单价。
-        // c 在此之后不再使用；先 drop 释放 Mutex 锁，load_all_rules 才能安全取锁（Mutex 不可重入）。
-        std::mem::drop(c);
+        // 通过已持有的读连接读缓存 Token 和价格规则，避免请求等待后台写事务。
         let cache_savings: i64 = {
             let mut total = 0i64;
-            // 收集范围内各模型的缓存读取 token（需重新拿锁，块作用域结束后释放）
             let model_cache: Vec<(String, i64)> = {
-                let c2 = st.db.read_conn();
-                let mut stmt = q!(c2.prepare(&format!(
+                let mut stmt = q!(c.prepare(&format!(
                     "SELECT model_normalized, COALESCE(SUM(cache_read_tokens),0) FROM model_calls WHERE {range_clause} AND cache_read_tokens IS NOT NULL AND cache_read_tokens > 0 {call_filter} GROUP BY model_normalized"
                 )));
                 let rows = q!(stmt.query_map(
@@ -512,8 +510,8 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                 ));
                 rows.filter_map(|r| r.ok()).collect()
             };
-            // 加载启用规则（此时未持有 conn 锁）
-            let rules = st.db.load_all_rules();
+            let rules = HubDb::load_all_rules_from(&c);
+            drop(c);
             let mut engine = metria_pricing::PricingEngine::new();
             for r in rules {
                 engine.add_rule(r);
@@ -623,17 +621,15 @@ fn query_filter_options_detail(
     let agents = {
         let mut stmt = c
             .prepare(
-                "SELECT id, MAX(label) AS label FROM (
-                     SELECT mc.client_id AS id, COALESCE(cl.display_name, mc.client_id) AS label
-                     FROM model_calls mc LEFT JOIN clients cl ON cl.id = mc.client_id
-                     WHERE mc.started_at >= ?1 AND mc.started_at < ?2
-                       AND mc.client_id IS NOT NULL AND mc.client_id != ''
-                     UNION ALL
-                     SELECT ue.client_id AS id, COALESCE(cl.display_name, ue.client_id) AS label
-                     FROM usage_events ue LEFT JOIN clients cl ON cl.id = ue.client_id
-                     WHERE ue.timestamp >= ?1 AND ue.timestamp < ?2
-                       AND ue.client_id IS NOT NULL AND ue.client_id != ''
-                 ) GROUP BY id ORDER BY label, id",
+                "SELECT ids.id, COALESCE(cl.display_name, ids.id) AS label FROM (
+                     SELECT client_id AS id FROM model_calls
+                     WHERE started_at >= ?1 AND started_at < ?2
+                       AND client_id IS NOT NULL AND client_id != ''
+                     UNION
+                     SELECT client_id FROM usage_events
+                     WHERE timestamp >= ?1 AND timestamp < ?2
+                       AND client_id IS NOT NULL AND client_id != ''
+                 ) ids LEFT JOIN clients cl ON cl.id = ids.id ORDER BY label, ids.id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -684,12 +680,16 @@ fn query_filter_options_rollup(
             WHERE bucket >= ?3 AND bucket < ?4
             UNION ALL
             SELECT client_id, COALESCE(model_normalized, '') FROM model_calls
-            WHERE started_at >= ?1 AND started_at < ?2
-              AND (started_at < ?3 OR started_at >= ?4)
+            WHERE started_at >= ?1 AND started_at < ?3
+            UNION ALL
+            SELECT client_id, COALESCE(model_normalized, '') FROM model_calls
+            WHERE started_at >= ?4 AND started_at < ?2
             UNION ALL
             SELECT client_id, COALESCE(model_normalized, '') FROM usage_events
-            WHERE timestamp >= ?1 AND timestamp < ?2
-              AND (timestamp < ?3 OR timestamp >= ?4)
+            WHERE timestamp >= ?1 AND timestamp < ?3
+            UNION ALL
+            SELECT client_id, COALESCE(model_normalized, '') FROM usage_events
+            WHERE timestamp >= ?4 AND timestamp < ?2
         )";
     let args = [
         from.to_rfc3339(),
@@ -755,7 +755,7 @@ pub(crate) async fn usage_heatmap(
 ///
 /// 以下情况整体回退到按小时分组的明细，宁可慢也不改口径：
 ///   * 带维度筛选（预聚合不带维度）；
-///   * 预聚合缺行或 payload 版本过期；
+///   * 快路径整体不可用（单个缺桶只检查对应小时）；
 ///   * 时区偏移不是整小时（如 Asia/Kolkata +5:30），此时一个 UTC 整点桶会横跨
 ///     两个本地小时/日期，按桶映射会把数据算到错误的格子里。
 fn hourly_heatmap_source(
@@ -766,26 +766,31 @@ fn hourly_heatmap_source(
     fargs: &[SqlValue],
     timezone: &Tz,
 ) -> Result<Vec<(String, crate::perfrollup::HeatmapAgg)>, String> {
-    match crate::perfrollup::fast_hours(db, from, to, filter) {
-        Ok(Some(list)) => {
-            let aligned = list.iter().all(|(bucket, _)| {
-                DateTime::parse_from_rfc3339(&crate::perfrollup::hour_bucket(*bucket))
-                    .map(|ts| ts.with_timezone(timezone).minute() == 0)
-                    .unwrap_or(false)
-            });
-            if aligned {
-                return Ok(list
-                    .into_iter()
-                    .map(|(bucket, agg)| (crate::perfrollup::hour_bucket(bucket), agg.heatmap))
-                    .collect());
-            }
+    let mut hours = Vec::new();
+    let mut aligned = true;
+    let complete = crate::perfrollup::visit_fast_hours(db, from, to, filter, |bucket, agg, _| {
+        aligned &= bucket.with_timezone(timezone).minute() == 0;
+        if aligned {
+            hours.push((crate::perfrollup::hour_bucket(bucket), agg.heatmap));
         }
-        Ok(None) => {}
-        Err(e) => return Err(e.to_string()),
+    })
+    .map_err(|e| e.to_string())?;
+    if complete && aligned {
+        return Ok(hours);
+    }
+    if complete && starts_before_archive(db, from) {
+        return Err("时区未与 UTC 小时对齐，且查询范围包含已归档明细".into());
     }
     let grouped = crate::perfrollup::scan_heatmap_grouped(db, from, to, filter, fargs)
         .map_err(|e| e.to_string())?;
     Ok(grouped.into_iter().collect())
+}
+
+fn starts_before_archive(db: &HubDb, from: DateTime<Utc>) -> bool {
+    crate::archive::watermark_read(db)
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|watermark| from < watermark)
 }
 
 fn query_usage_heatmap(db: &HubDb, p: &RangeParams) -> Result<serde_json::Value, String> {
@@ -3926,7 +3931,7 @@ pub(crate) async fn usage_latency(
         let duration = match crate::perfrollup::fast_aggregate(&st.db, from, to, &mc_filter) {
             Ok(Some(agg)) => agg.duration,
             Ok(None) => {
-                let agg = q!(crate::perfrollup::scan_calls(
+                let agg = q!(crate::perfrollup::scan_call_performance(
                     &st.db, from, to, &mc_filter, &mc_fargs
                 ));
                 agg.duration
@@ -3966,7 +3971,7 @@ pub(crate) async fn usage_performance(
         // 两条路径共用 perfrollup 的逐行累加逻辑，保证口径一致。
         let acc = match crate::perfrollup::fast_aggregate(&st.db, from, to, &filter) {
             Ok(Some(agg)) => agg,
-            Ok(None) => q!(crate::perfrollup::scan_calls(
+            Ok(None) => q!(crate::perfrollup::scan_call_performance(
                 &st.db, from, to, &filter, &fargs
             )),
             Err(e) => {
@@ -4080,12 +4085,19 @@ pub(crate) async fn usage_performance_timeseries(
         let (from, to) = parse_range(&p);
         let bucket_secs = bucket_granularity(&p, from, to);
         let (filter, fargs) = range_filter_usage(&p);
-        // 无维度筛选且分桶 ≥1 小时时，完整小时读性能预聚合；当前/缺失小时由
-        // fast_hours 按小时补明细。24 小时内的 5/15 分钟桶保持明细精确路径。
-        if should_use_perf_rollup(bucket_secs, &filter) {
-            match crate::perfrollup::fast_hours_with_source(&st.db, from, to, "") {
-                Ok(Some(hours)) => {
-                    let (points, _) = perf_hours_to_points(&hours, bucket_secs, "performance");
+        let use_rollup = should_use_perf_rollup(bucket_secs, &filter);
+        // 长范围沿用存储的 TTFT、首字节和 ITL 平均值；现有 payload 包含派生数据。
+        let legacy_detail = to - from > Duration::days(90);
+        if use_rollup && legacy_detail && starts_before_archive(&st.db, from) {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "perf_rollup_unavailable",
+                "查询范围超过 90 天且包含已归档明细，无法安全回退",
+            );
+        }
+        if use_rollup && !legacy_detail {
+            match perf_timeseries_from_rollup(&st.db, from, to, bucket_secs, "performance") {
+                Ok(Some(points)) => {
                     return Json(serde_json::json!({
                         "series": fill_performance_timeseries(points, from, to, bucket_secs)
                     }))
@@ -4109,54 +4121,31 @@ pub(crate) async fn usage_performance_timeseries(
             format!("strftime('%Y-%m-%dT%H:%M:%S+00:00', datetime((CAST(strftime('%s', started_at) AS INTEGER) / {bucket_secs}) * {bucket_secs}, 'unixepoch'))")
         };
         let mut stmt = q!(c.prepare(&format!(
-            "SELECT {bucket_expr} AS b,
-                    ttft_ms, first_byte_latency_ms, generation_duration_ms,
-                    output_tokens_per_second_milli, inter_token_latency_avg_ms
+            "SELECT {bucket_expr} AS b, COUNT(*),
+                    SUM(ttft_ms) / COUNT(ttft_ms),
+                    SUM(first_byte_latency_ms) / COUNT(first_byte_latency_ms),
+                    SUM(generation_duration_ms) / COUNT(generation_duration_ms),
+                    SUM(output_tokens_per_second_milli) / COUNT(output_tokens_per_second_milli),
+                    SUM(inter_token_latency_avg_ms) / COUNT(inter_token_latency_avg_ms)
              FROM model_calls
-             WHERE started_at >= ?1 AND started_at < ?2 {filter}"
+             WHERE started_at >= ?1 AND started_at < ?2 {filter}
+             GROUP BY b ORDER BY b"
         )));
         let rows = q!(
             stmt.query_map(params_from_iter(range_args(&from, &to, fargs)), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                ))
+                Ok(serde_json::json!({
+                    "bucket": r.get::<_, String>(0)?,
+                    "count": r.get::<_, i64>(1)?,
+                    "ttft_avg_ms": r.get::<_, Option<i64>>(2)?,
+                    "first_byte_avg_ms": r.get::<_, Option<i64>>(3)?,
+                    "generation_avg_ms": r.get::<_, Option<i64>>(4)?,
+                    "output_tokens_per_second_milli_avg": r.get::<_, Option<i64>>(5)?,
+                    "inter_token_latency_avg_ms": r.get::<_, Option<i64>>(6)?,
+                }))
             })
         );
-        let mut buckets: std::collections::HashMap<String, Vec<[Option<i64>; 5]>> = Default::default();
-        for row in rows.flatten() {
-            buckets
-                .entry(row.0)
-                .or_default()
-                .push([row.1, row.2, row.3, row.4, row.5]);
-        }
-        let mut points = Vec::new();
-        for (bucket, values) in buckets {
-            let avg = |index: usize| -> Option<i64> {
-                let values: Vec<i64> = values.iter().filter_map(|row| row[index]).collect();
-                if values.is_empty() {
-                    None
-                } else {
-                    Some(values.iter().sum::<i64>() / values.len() as i64)
-                }
-            };
-            points.push(serde_json::json!({
-                "bucket": bucket,
-                "count": values.len(),
-                "ttft_avg_ms": avg(0),
-                "first_byte_avg_ms": avg(1),
-                "generation_avg_ms": avg(2),
-                "output_tokens_per_second_milli_avg": avg(3),
-                "inter_token_latency_avg_ms": avg(4),
-            }));
-        }
-        points.sort_by(|a, b| a["bucket"].as_str().cmp(&b["bucket"].as_str()));
         Json(serde_json::json!({
-            "series": fill_performance_timeseries(points, from, to, bucket_secs)
+            "series": fill_performance_timeseries(rows.flatten().collect(), from, to, bucket_secs)
         }))
         .into_response()
     })
@@ -4177,55 +4166,63 @@ fn timeseries_bucket_key(ts: DateTime<Utc>, bucket_secs: i64) -> String {
     }
 }
 
-/// 把 `fast_hours` 的逐小时 `PerfHour` 合并成目标时序桶（1 小时或 1 天）。
-///
-/// 返回 `(points, used_rollup)`；`used_rollup` 表示是否至少一个桶来自预聚合。
-/// 快路径内的明细补桶同样使用直方图，响应级近似标注由调用方决定。
-fn perf_hours_to_points(
-    hours: &[(DateTime<Utc>, crate::perfrollup::PerfHour, bool)],
+/// 小时按顺序到达，只累加当前时序桶的直方图。
+fn perf_timeseries_from_rollup(
+    db: &HubDb,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
     bucket_secs: i64,
     metric: &str,
-) -> (Vec<serde_json::Value>, bool) {
-    use std::collections::BTreeMap;
-
-    let mut merged: BTreeMap<String, crate::perfrollup::PerfHour> = BTreeMap::new();
-    let mut used_rollup = false;
-    for (bucket, hour, from_rollup) in hours {
-        used_rollup |= *from_rollup;
-        let start = floor_ts(*bucket, bucket_secs);
-        let key = timeseries_bucket_key(start, bucket_secs);
-        merged.entry(key).or_default().merge(hour);
-    }
-
-    let points = merged
-        .into_iter()
-        .map(|(bucket, hour)| {
-            if metric == "latency" {
-                serde_json::json!({
-                    "bucket": bucket,
-                    "count": hour.duration.count,
-                    "avg_ms": hour.duration.avg(),
-                    "p50_ms": hour.duration.quantile(0.50),
-                    "p95_ms": hour.duration.quantile(0.95),
-                    "p99_ms": hour.duration.quantile(0.99),
-                })
-            } else {
-                serde_json::json!({
-                    "bucket": bucket,
-                    "count": hour.call_count,
-                    "ttft_avg_ms": hour.ttft.avg(),
-                    "first_byte_avg_ms": hour.first_byte.avg(),
-                    "generation_avg_ms": hour.generation.avg(),
-                    "output_tokens_per_second_milli_avg": hour
-                        .speed
-                        .avg()
-                        .map(|value| (value * 1000.0).round() as i64),
-                    "inter_token_latency_avg_ms": hour.inter_token.avg(),
-                })
+) -> Result<Option<Vec<serde_json::Value>>, StorageError> {
+    let mut points = Vec::new();
+    let mut current: Option<(DateTime<Utc>, PerfHour)> = None;
+    let complete = crate::perfrollup::visit_fast_hours(db, from, to, "", |bucket, hour, _| {
+        let start = floor_ts(bucket, bucket_secs);
+        if let Some((active, agg)) = &mut current {
+            if *active == start {
+                agg.merge(&hour);
+                return;
             }
+            points.push(perf_timeseries_point(*active, agg, bucket_secs, metric));
+        }
+        current = Some((start, hour));
+    })?;
+    if let Some((bucket, hour)) = current {
+        points.push(perf_timeseries_point(bucket, &hour, bucket_secs, metric));
+    }
+    Ok(complete.then_some(points))
+}
+
+fn perf_timeseries_point(
+    start: DateTime<Utc>,
+    hour: &PerfHour,
+    bucket_secs: i64,
+    metric: &str,
+) -> serde_json::Value {
+    let bucket = timeseries_bucket_key(start, bucket_secs);
+    if metric == "latency" {
+        serde_json::json!({
+            "bucket": bucket,
+            "count": hour.duration.count,
+            "avg_ms": hour.duration.avg(),
+            "p50_ms": hour.duration.quantile(0.50),
+            "p95_ms": hour.duration.quantile(0.95),
+            "p99_ms": hour.duration.quantile(0.99),
         })
-        .collect();
-    (points, used_rollup)
+    } else {
+        serde_json::json!({
+            "bucket": bucket,
+            "count": hour.call_count,
+            "ttft_avg_ms": hour.ttft.avg(),
+            "first_byte_avg_ms": hour.first_byte.avg(),
+            "generation_avg_ms": hour.generation.avg(),
+            "output_tokens_per_second_milli_avg": hour
+                .speed
+                .avg()
+                .map(|value| (value * 1000.0).round() as i64),
+            "inter_token_latency_avg_ms": hour.inter_token.avg(),
+        })
+    }
 }
 
 fn fill_performance_timeseries(
@@ -4276,10 +4273,8 @@ pub(crate) async fn usage_latency_timeseries(
         // 无筛选且分桶 ≥1 小时：完整小时读性能预聚合，当前/缺失小时按小时补明细；
         // 24 小时内的 5/15 分钟桶继续走明细精确分位数。
         if should_use_perf_rollup(bucket_secs, &mc_filter) {
-            match crate::perfrollup::fast_hours_with_source(&st.db, from, to, "") {
-                Ok(Some(hours)) => {
-                    let (points, _used_rollup) =
-                        perf_hours_to_points(&hours, bucket_secs, "latency");
+            match perf_timeseries_from_rollup(&st.db, from, to, bucket_secs, "latency") {
+                Ok(Some(points)) => {
                     let filled = fill_latency_timeseries(points, from, to, bucket_secs);
                     // 快速路径内即使某些小时回退明细，也由直方图合并计算分位数（近似）；
                     // 纯明细路径在下方单独标 false。
@@ -4810,8 +4805,8 @@ mod cache_hit_rate_tests {
 #[cfg(test)]
 mod query_optimization_tests {
     use super::{
-        perf_hours_to_points, query_filter_options, query_filter_options_detail, rollup_source_cte,
-        should_use_perf_rollup,
+        perf_timeseries_from_rollup, query_filter_options, query_filter_options_detail,
+        query_usage_daily, rollup_source_cte, should_use_perf_rollup, RangeParams,
     };
     use crate::config::HubConfig;
     use crate::db::HubDb;
@@ -4986,6 +4981,39 @@ mod query_optimization_tests {
     }
 
     #[test]
+    fn daily_non_integral_timezone_does_not_read_archived_detail() {
+        let db = test_db("daily-archived-timezone");
+        let to = current_hour();
+        let from = to - Duration::days(91);
+        let first_hour_end = from + Duration::hours(1);
+        seed_call(
+            &db,
+            "archived-call",
+            &(from + Duration::minutes(10)).to_rfc3339(),
+            "agent-a",
+            "model-a",
+            300,
+        );
+        crate::perfrollup::rebuild(&db, from, first_hour_end).unwrap();
+        db.setting_set(
+            crate::archive::KEY_ARCHIVE_WATERMARK,
+            &first_hour_end.to_rfc3339(),
+        )
+        .unwrap();
+        let mut p = RangeParams {
+            from: Some(from.to_rfc3339()),
+            to: Some(to.to_rfc3339()),
+            timezone: Some("UTC".into()),
+            ..RangeParams::default()
+        };
+        assert_eq!(query_usage_daily(&db, &p).unwrap()[0]["model_calls"], 1);
+
+        p.timezone = Some("Asia/Kolkata".into());
+        let err = query_usage_daily(&db, &p).unwrap_err();
+        assert!(err.contains("查询范围包含已归档明细"), "{err}");
+    }
+
+    #[test]
     fn rollup_cte_edges_do_not_double_count() {
         let db = test_db("cte-edges");
         // 混合 Z / +00:00，覆盖非整点、跨小时与跨日。
@@ -5059,7 +5087,10 @@ mod query_optimization_tests {
             rows.filter_map(|r| r.ok()).collect::<Vec<_>>().join("\n")
         };
         assert!(
-            plan.contains("idx_calls_time"),
+            plan.lines().any(|line| {
+                line.contains("SEARCH model_calls USING")
+                    && line.contains("(started_at>? AND started_at<?)")
+            }),
             "明细边缘窗口应使用 started_at 索引，实际计划: {plan}"
         );
         assert!(!cte.contains("substr(bucket"), "rollup 侧不得再包裹 substr");
@@ -5190,7 +5221,7 @@ mod query_optimization_tests {
     }
 
     #[test]
-    fn perf_hours_to_points_match_detail_and_mark_sources() {
+    fn perf_timeseries_matches_detail_and_preserves_empty_buckets() {
         let db = test_db("perf-points");
         for (offset, id) in [(-3, "pc1"), (-2, "pc2"), (-1, "pc3")] {
             let started =
@@ -5204,14 +5235,16 @@ mod query_optimization_tests {
         let hours = crate::perfrollup::fast_hours_with_source(&db, from, to, "")
             .unwrap()
             .unwrap();
-        let (latency, latency_rollup) = perf_hours_to_points(&hours, 3600, "latency");
+        let latency = perf_timeseries_from_rollup(&db, from, to, 3600, "latency")
+            .unwrap()
+            .unwrap();
         let raw = crate::perfrollup::scan_calls(&db, from, to, "", &[]).unwrap();
         let latency_count: u64 = latency
             .iter()
             .map(|p| p["count"].as_u64().unwrap_or(0))
             .sum();
         assert_eq!(latency_count, raw.duration.count);
-        assert!(latency_rollup, "覆盖完整小时时应至少有一个 rollup 桶");
+        assert!(hours.iter().any(|(_, _, from_rollup)| *from_rollup));
         // 预聚合与明细逐小时平均值一致（样本数/平均值是精确统计）。
         for (bucket, _, from_rollup) in &hours {
             if !from_rollup {
@@ -5228,26 +5261,17 @@ mod query_optimization_tests {
             assert_eq!(point["count"].as_u64(), Some(detail_hour.duration.count));
         }
 
-        let (performance, _) = perf_hours_to_points(&hours, 3600, "performance");
+        let performance = perf_timeseries_from_rollup(&db, from, to, 3600, "performance")
+            .unwrap()
+            .unwrap();
         let perf_count: u64 = performance
             .iter()
             .map(|p| p["count"].as_u64().unwrap_or(0))
             .sum();
         assert_eq!(perf_count, raw.call_count);
 
-        let empty = crate::perfrollup::PerfHour::new();
-        let (empty_points, used) =
-            perf_hours_to_points(&[(current_hour(), empty, true)], 3600, "latency");
-        assert!(used);
-        assert_eq!(empty_points[0]["count"], 0);
-        assert!(empty_points[0]["avg_ms"].is_null(), "空桶不得填 0");
-
-        let (_, used_detail) = perf_hours_to_points(
-            &[(current_hour(), crate::perfrollup::PerfHour::new(), false)],
-            3600,
-            "latency",
-        );
-        assert!(!used_detail, "纯明细来源必须标注为精确");
+        assert_eq!(latency[0]["count"], 0);
+        assert!(latency[0]["avg_ms"].is_null(), "空桶不得填 0");
         assert!(!should_use_perf_rollup(900, ""));
         assert!(should_use_perf_rollup(3600, ""));
         assert!(should_use_perf_rollup(86_400, ""));

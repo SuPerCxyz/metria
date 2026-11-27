@@ -30,8 +30,10 @@ const SPEED_HIST_MAX: f64 = 100_000.0;
 pub const PAYLOAD_VERSION: u32 = 1;
 /// 全量重建成功后持久化的版本键；用于避免每次启动逐行扫描 payload。
 pub const PAYLOAD_VERSION_KEY: &str = "perf_rollup_payload_version";
-/// 快路径最大范围（90 天）；超过后走明细，避免把全年小时 payload 全部反序列化进内存。
-pub const MAX_FAST_RANGE_HOURS: i64 = 90 * 24;
+/// 快路径覆盖包括闰年在内的一年范围。
+pub const MAX_FAST_RANGE_HOURS: i64 = 366 * 24;
+/// 占用的小时聚合内存上限独立于请求范围。
+const FAST_BATCH_HOURS: i64 = 7 * 24;
 /// dirty 队列单轮默认上限。
 pub const DEFAULT_DIRTY_BATCH: usize = 48;
 
@@ -651,7 +653,7 @@ fn bind_range(from: DateTime<Utc>, to: DateTime<Utc>, extra_args: &[SqlValue]) -
 ///
 /// * `Ok(Some(hour))`：版本一致且可解析；
 /// * `Ok(None)`：版本过期，按“需补桶”处理；
-/// * `Err`：JSON 损坏，调用方整体回退明细。
+/// * `Err`：JSON 损坏，调用方处理为缺桶或已归档不可用。
 fn decode_payload(payload: &str) -> Result<Option<PerfHour>, serde_json::Error> {
     let value: serde_json::Value = serde_json::from_str(payload)?;
     let version = value.get("v").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -683,8 +685,10 @@ fn load_rollup_meta(
     let c = db.read_conn();
     let mut stmt = c
         .prepare(
-            "SELECT bucket, built_at, payload FROM hourly_performance_rollups \
-             WHERE bucket >= ?1 AND bucket < ?2 ORDER BY bucket",
+            "SELECT p.bucket, p.built_at, p.payload, d.hour IS NOT NULL
+             FROM hourly_performance_rollups p
+             LEFT JOIN perf_rollup_dirty_hours d ON d.hour = p.bucket
+             WHERE p.bucket >= ?1 AND p.bucket < ?2 ORDER BY p.bucket",
         )
         .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
     let mut rows = stmt
@@ -697,16 +701,22 @@ fn load_rollup_meta(
         let bucket_raw: String = row
             .get(0)
             .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
-        let built_at_raw: String = row
-            .get(1)
-            .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
-        let payload: String = row
-            .get(2)
-            .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
         let Some(bucket) = parse_ts(&bucket_raw) else {
             continue;
         };
+        if bucket < from || bucket >= to || bucket != floor_hour(bucket) {
+            continue;
+        }
         let archived = archive_floor.is_some_and(|floor| bucket < floor);
+        let dirty: bool = row
+            .get(3)
+            .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
+        if dirty && !archived {
+            continue;
+        }
+        let built_at_raw: String = row
+            .get(1)
+            .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
         let hour_end = bucket + chrono::Duration::hours(1);
         let built_at = match parse_ts(&built_at_raw) {
             Some(ts) => ts,
@@ -730,6 +740,9 @@ fn load_rollup_meta(
             }
             continue;
         }
+        let payload: String = row
+            .get(2)
+            .map_err(|e| RollupLoadError::Storage(StorageError::from(e)))?;
         match decode_payload(&payload) {
             Ok(Some(hour)) => {
                 out.insert(bucket, hour);
@@ -761,6 +774,18 @@ fn build_hours_from_detail(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<BTreeMap<DateTime<Utc>, PerfHour>, StorageError> {
+    // 小时级调用聚合的权威来源是 model_calls；usage rollup 可能不含晚到调用。
+    {
+        let c = db.read_conn();
+        let has_calls: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM model_calls WHERE started_at >= ?1 AND started_at < ?2)",
+            )?
+            .query_row([from.to_rfc3339(), to.to_rfc3339()], |row| row.get(0))?;
+        if !has_calls {
+            return Ok(BTreeMap::new());
+        }
+    }
     let buckets = build_window(db, from, to)?;
     let mut out = BTreeMap::new();
     for (key, hour) in buckets {
@@ -771,33 +796,18 @@ fn build_hours_from_detail(
     Ok(out)
 }
 
-/// 按 UTC 小时返回 `[from, to)` 的聚合：逐小时决定读预聚合还是补该小时明细。
-///
-/// 覆盖规则：
-/// * 完整小时且 payload 版本一致、`built_at >= hour_end`：读预聚合；
-/// * 缺行、`built_at` 早于小时结束、版本过期：只用该小时明细补齐；
-/// * 连续多个需补小时合并为一次按小时分桶的明细扫描；
-/// * 两端不完整小时与当前未完成小时走明细；
-/// * 头/尾片段与 >90 天回退按**原始 watermark** 判断是否与已删除明细相交；
-///   完整小时缺桶、payload 损坏或版本过期则按 `ceil_hour(watermark)` 判断，
-///   因为这些小时可能只保留了部分明细，无法完整重建，返回 `Err`。
-///
-/// 返回 `None` 仅表示本次无法安全给出结果（带维度筛选、明细扫描/预聚合读取的
-/// DB 错误），调用方应整体回退明细；若范围与归档区间相交，Storage 错误也返回
-/// `Err`，不会静默回退到已归档明细。单个缺桶只按小时补扫明细，不再触发整段回退。
+/// 收集查询范围内的逐小时聚合。聚合接口优先使用 [`visit_fast_hours`] 边读边合并。
 pub fn fast_hours(
     db: &HubDb,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     filter: &str,
 ) -> Result<Option<PerfHourList>, StorageError> {
-    let hours = fast_hours_with_source(db, from, to, filter)?;
-    Ok(hours.map(|hours| {
-        hours
-            .into_iter()
-            .map(|(bucket, hour, _)| (bucket, hour))
-            .collect()
-    }))
+    let mut hours = Vec::new();
+    let complete = visit_fast_hours(db, from, to, filter, |bucket, hour, _| {
+        hours.push((bucket, hour));
+    })?;
+    Ok(complete.then_some(hours))
 }
 
 /// 与 [`fast_hours`] 相同，但额外返回每个桶是否来自预聚合。
@@ -811,14 +821,32 @@ pub fn fast_hours_with_source(
     to: DateTime<Utc>,
     filter: &str,
 ) -> Result<Option<PerfHourListWithSource>, StorageError> {
+    let mut hours = Vec::new();
+    let complete = visit_fast_hours(db, from, to, filter, |bucket, hour, from_rollup| {
+        hours.push((bucket, hour, from_rollup));
+    })?;
+    Ok(complete.then_some(hours))
+}
+
+/// 按时间顺序消费完整桶和头尾明细，最多保留一个批次的聚合。
+///
+/// 返回 `false` 时由调用方丢弃已消费的结果并回退。归档水位前无法读取完整
+/// payload 时返回错误；边缘片段按原始水位判断，完整小时按向上取整的水位判断。
+pub(crate) fn visit_fast_hours(
+    db: &HubDb,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    filter: &str,
+    mut visit: impl FnMut(DateTime<Utc>, PerfHour, bool),
+) -> Result<bool, StorageError> {
     if !filter.trim().is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
     if to <= from {
-        return Ok(Some(Vec::new()));
+        return Ok(true);
     }
 
-    // 原始水位用于判断“范围是否与已删除明细相交”；整点 floor 只用于判断
+    // 原始水位用于判断范围是否与已删除明细相交；整点水位用于判断
     // 完整小时能否从明细重建（水位所在小时可能只删除了前半小时的明细）。
     let archive_watermark = match crate::archive::watermark_read(db) {
         Some(raw) => match parse_ts(&raw) {
@@ -836,23 +864,22 @@ pub fn fast_hours_with_source(
             warn!(
                 from = %from,
                 to = %to,
-                "性能预聚合范围超过 90 天且包含归档区间，拒绝回退到已归档明细"
+                "性能预聚合范围超过 366 天且包含归档区间，拒绝回退到已归档明细"
             );
             return Err(StorageError::Query(
-                "查询范围超过 90 天且包含已归档明细，无法安全回退".into(),
+                "查询范围超过 366 天且包含已归档明细，无法安全回退".into(),
             ));
         }
         debug!(
             hours = (to - from).num_hours(),
             "性能预聚合范围超过上限，回退明细"
         );
-        return Ok(None);
+        return Ok(false);
     }
 
     let now = Utc::now();
     let mid_start = ceil_hour(from);
     let mid_end = floor_hour(to).min(floor_hour(now));
-    let mut out: PerfHourListWithSource = Vec::new();
 
     // 头部不完整小时；若头部落在归档水位之前，明细已删除，不能静默少计。
     let head_end = mid_start.min(to);
@@ -864,74 +891,42 @@ pub fn fast_hours_with_source(
             )));
         }
         match scan_calls(db, from, head_end, "", &[]) {
-            Ok(agg) => out.push((floor_hour(from), agg, false)),
+            Ok(agg) => visit(floor_hour(from), agg, false),
             Err(e) => {
                 warn!(error = %e, "性能预聚合头部明细扫描失败，整体回退");
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
 
-    let full_hours = complete_hours(from, mid_end);
-    let rollups = match load_rollup_meta(db, mid_start, mid_end, archive_floor) {
-        Ok(v) => v,
-        Err(RollupLoadError::ArchivedUnavailable { bucket, reason }) => {
-            warn!(
-                bucket = %bucket,
-                reason = %reason,
-                "归档水位前的性能预聚合不可用，拒绝回退到已归档明细"
-            );
-            return Err(StorageError::Query(format!(
-                "性能预聚合不可用（bucket={bucket}）: {reason}"
-            )));
-        }
-        Err(RollupLoadError::Storage(e)) => {
-            if archive_watermark.is_some_and(|watermark| from < watermark) {
-                warn!(error = %e, from = %from, "归档区间内读取性能预聚合失败，拒绝回退到已归档明细");
+    let mut rollup_hours = 0;
+    let mut repaired_hours = 0;
+    let mut batch_start = mid_start;
+    while batch_start < mid_end {
+        let batch_end =
+            batch_start + (mid_end - batch_start).min(chrono::Duration::hours(FAST_BATCH_HOURS));
+        match visit_full_hours(db, batch_start, batch_end, archive_floor, &mut visit) {
+            Ok((rollups, repaired)) => {
+                rollup_hours += rollups;
+                repaired_hours += repaired;
+            }
+            Err(RollupLoadError::ArchivedUnavailable { bucket, reason }) => {
+                warn!(bucket = %bucket, reason = %reason, "归档水位前的性能预聚合不可用");
                 return Err(StorageError::Query(format!(
-                    "读取性能预聚合失败且范围包含已归档明细: {e}"
+                    "性能预聚合不可用（bucket={bucket}）: {reason}"
                 )));
             }
-            warn!(error = %e, "读取性能预聚合失败，整体回退");
-            return Ok(None);
-        }
-    };
-
-    let mut repaired = 0usize;
-    let mut index = 0usize;
-    while index < full_hours.len() {
-        let hour = full_hours[index];
-        if let Some(acc) = rollups.get(&hour) {
-            out.push((hour, acc.clone(), true));
-            index += 1;
-            continue;
-        }
-        // 连续需补小时合并为一次明细扫描，但仍按小时独立入桶，禁止合并后再拆。
-        let run_start = index;
-        while index < full_hours.len() && !rollups.contains_key(&full_hours[index]) {
-            if archive_floor.is_some_and(|floor| full_hours[index] < floor) {
-                let bucket = hour_bucket(full_hours[index]);
-                warn!(bucket = %bucket, "性能预聚合缺桶且该小时明细已归档");
-                return Err(StorageError::Query(format!(
-                    "性能预聚合缺桶且明细已归档（bucket={bucket}）"
-                )));
+            Err(RollupLoadError::Storage(e)) => {
+                if archive_watermark.is_some_and(|watermark| from < watermark) {
+                    return Err(StorageError::Query(format!(
+                        "读取性能预聚合失败且范围包含已归档明细: {e}"
+                    )));
+                }
+                warn!(error = %e, "读取或补齐性能预聚合失败，整体回退");
+                return Ok(false);
             }
-            index += 1;
         }
-        let run = &full_hours[run_start..index];
-        let detail_from = run[0];
-        let detail_to = run[run.len() - 1] + chrono::Duration::hours(1);
-        let mut detail = match build_hours_from_detail(db, detail_from, detail_to) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "性能预聚合补桶扫描失败，整体回退");
-                return Ok(None);
-            }
-        };
-        repaired += run.len();
-        for hour in run {
-            out.push((*hour, detail.remove(hour).unwrap_or_default(), false));
-        }
+        batch_start = batch_end;
     }
 
     // 尾部：当前未完成小时或未对齐到整点的结束片段。
@@ -943,36 +938,72 @@ pub fn fast_hours_with_source(
             )));
         }
         match scan_calls(db, mid_end, to, "", &[]) {
-            Ok(agg) => out.push((floor_hour(mid_end), agg, false)),
+            Ok(agg) => visit(floor_hour(mid_end), agg, false),
             Err(e) => {
+                if archive_watermark.is_some_and(|watermark| from < watermark) {
+                    return Err(StorageError::Query(format!(
+                        "读取性能预聚合尾部明细失败且范围包含已归档明细: {e}"
+                    )));
+                }
                 warn!(error = %e, "性能预聚合尾部明细扫描失败，整体回退");
-                return Ok(None);
+                return Ok(false);
             }
         }
     }
 
-    debug!(
-        rollup_hours = rollups.len(),
-        repaired_hours = repaired,
-        buckets = out.len(),
-        "性能预聚合快速路径"
-    );
-    Ok(Some(out))
+    debug!(rollup_hours, repaired_hours, "性能预聚合快速路径");
+    Ok(true)
 }
 
-/// 把 [`fast_hours`] 的结果合并成整段聚合（延迟/性能/总览分位数用）。
+fn visit_full_hours(
+    db: &HubDb,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    archive_floor: Option<DateTime<Utc>>,
+    visit: &mut impl FnMut(DateTime<Utc>, PerfHour, bool),
+) -> Result<(usize, usize), RollupLoadError> {
+    let mut rollups = load_rollup_meta(db, from, to, archive_floor)?;
+    let (rollup_hours, mut repaired_hours) = (rollups.len(), 0);
+    let one_hour = chrono::Duration::hours(1);
+    let mut hour = from;
+    while hour < to {
+        if let Some(agg) = rollups.remove(&hour) {
+            visit(hour, agg, true);
+            hour += one_hour;
+            continue;
+        }
+        if archive_floor.is_some_and(|floor| hour < floor) {
+            return Err(RollupLoadError::ArchivedUnavailable {
+                bucket: hour_bucket(hour),
+                reason: "缺桶且明细已归档".into(),
+            });
+        }
+        // 合并相邻缺桶的查询范围，每小时仍独立合并。
+        let gap_end = rollups
+            .range(hour..)
+            .next()
+            .map_or(to, |(&bucket, _)| bucket);
+        let mut detail =
+            build_hours_from_detail(db, hour, gap_end).map_err(RollupLoadError::Storage)?;
+        repaired_hours += detail.len();
+        while hour < gap_end {
+            visit(hour, detail.remove(&hour).unwrap_or_default(), false);
+            hour += one_hour;
+        }
+    }
+    Ok((rollup_hours, repaired_hours))
+}
+
+/// 边读边合并整段聚合（延迟/性能/总览分位数用）。
 pub fn fast_aggregate(
     db: &HubDb,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     filter: &str,
 ) -> Result<Option<PerfHour>, StorageError> {
-    let hours = fast_hours(db, from, to, filter)?;
-    Ok(hours.map(|hours| {
-        let mut merged = PerfHour::new();
-        for (_, hour) in hours {
-            merged.merge(&hour);
-        }
+    let mut merged = PerfHour::new();
+    let complete = visit_fast_hours(db, from, to, filter, |_, hour, _| merged.merge(&hour))?;
+    Ok(complete.then(|| {
         merged.finalize();
         merged
     }))
@@ -1362,6 +1393,21 @@ pub fn scan_calls(
     extra_filter: &str,
     extra_args: &[SqlValue],
 ) -> Result<PerfHour, StorageError> {
+    let mut acc = scan_call_performance(db, from, to, extra_filter, extra_args)?;
+    for (_, cell) in scan_heatmap_grouped(db, from, to, extra_filter, extra_args)? {
+        acc.heatmap.merge(&cell);
+    }
+    Ok(acc)
+}
+
+/// 性能、延迟和概览的明细回退只需要调用本身的指标。
+pub(crate) fn scan_call_performance(
+    db: &HubDb,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    extra_filter: &str,
+    extra_args: &[SqlValue],
+) -> Result<PerfHour, StorageError> {
     let mut acc = PerfHour::new();
     {
         let c = db.read_conn();
@@ -1415,17 +1461,13 @@ pub fn scan_calls(
             });
         }
     }
-    for (_, cell) in scan_heatmap_grouped(db, from, to, extra_filter, extra_args)? {
-        acc.heatmap.merge(&cell);
-    }
     acc.finalize();
     Ok(acc)
 }
 
 /// 热力图所需的 Token / 费用聚合，按 UTC 小时分组返回。
 ///
-/// 子查询结构与 `/usage/heatmap` 逐字段一致：Token 先取 `usage_events` 求和、
-/// 费用先取 `model_calls` 自身值，保证与明细路径口径相同。
+/// Token 先取 `usage_events` 按调用求和，费用先取 `model_calls` 自身值。
 pub fn scan_heatmap_grouped(
     db: &HubDb,
     from: DateTime<Utc>,
@@ -1434,28 +1476,24 @@ pub fn scan_heatmap_grouped(
     extra_args: &[SqlValue],
 ) -> Result<BTreeMap<String, HeatmapAgg>, StorageError> {
     let mut out: BTreeMap<String, HeatmapAgg> = BTreeMap::new();
-    let sub = |col: &str| {
-        format!("(SELECT SUM(u.{col}) FROM usage_events u WHERE u.model_call_id = m.id)")
-    };
     let c = db.read_conn();
+    // 同一个调用的用量只查一次。时间在分组键首位，让窄窗口仍能按时间定位。
     let sql = format!(
         "SELECT m.started_at, m.duration_ms,
-                COALESCE({s_input}, m.input_tokens), COALESCE({s_output}, m.output_tokens),
-                COALESCE({s_cache_read}, m.cache_read_tokens), COALESCE({s_cache_write}, m.cache_write_tokens),
-                COALESCE({s_reasoning}, m.reasoning_tokens),
-                COALESCE(m.reported_cost_micro_usd, {s_reported}),
-                COALESCE(m.calculated_cost_micro_usd, {s_calculated}),
-                COALESCE(m.estimated_cost_micro_usd, {s_estimated})
-         FROM model_calls m
-         WHERE m.started_at >= ?1 AND m.started_at < ?2 {extra_filter}",
-        s_input = sub("input_tokens"),
-        s_output = sub("output_tokens"),
-        s_cache_read = sub("cache_read_tokens"),
-        s_cache_write = sub("cache_write_tokens"),
-        s_reasoning = sub("reasoning_tokens"),
-        s_reported = sub("reported_cost_micro_usd"),
-        s_calculated = sub("calculated_cost_micro_usd"),
-        s_estimated = sub("estimated_cost_micro_usd"),
+                COALESCE(SUM(u.input_tokens), m.input_tokens),
+                COALESCE(SUM(u.output_tokens), m.output_tokens),
+                COALESCE(SUM(u.cache_read_tokens), m.cache_read_tokens),
+                COALESCE(SUM(u.cache_write_tokens), m.cache_write_tokens),
+                COALESCE(SUM(u.reasoning_tokens), m.reasoning_tokens),
+                COALESCE(m.reported_cost_micro_usd,
+                    SUM(CASE WHEN m.reported_cost_micro_usd IS NULL THEN u.reported_cost_micro_usd END)),
+                COALESCE(m.calculated_cost_micro_usd,
+                    SUM(CASE WHEN m.calculated_cost_micro_usd IS NULL THEN u.calculated_cost_micro_usd END)),
+                COALESCE(m.estimated_cost_micro_usd,
+                    SUM(CASE WHEN m.estimated_cost_micro_usd IS NULL THEN u.estimated_cost_micro_usd END))
+         FROM (SELECT * FROM model_calls WHERE started_at >= ?1 AND started_at < ?2 {extra_filter}) m
+         LEFT JOIN usage_events u ON u.model_call_id = m.id
+         GROUP BY m.started_at, m.id"
     );
     let mut stmt = c.prepare(&sql)?;
     let args = bind_range(from, to, extra_args);

@@ -814,6 +814,7 @@ fn dirty_hours_kept_when_rebuild_guard_is_busy() {
     perfrollup::rebuild_history(&db).unwrap();
     let hour = current_hour() - Duration::hours(4);
     assert_eq!(perf_rows_for(&db, hour), 1);
+    seed_extra_call(&db, -4, "call-dirty-extra-guard");
 
     let guard = db.rebuild_guard();
     assert_eq!(perfrollup::invalidate_hours(&db, &[hour]).unwrap(), 1);
@@ -824,6 +825,9 @@ fn dirty_hours_kept_when_rebuild_guard_is_busy() {
         "guard 被占用时不得删除现有 rollup，避免归档推进后既无 rollup 又无明细"
     );
     assert_eq!(perfrollup::rebuild_dirty_hours(&db, 48).unwrap(), 0);
+    let to = hour + Duration::hours(1);
+    let fast = fast_agg(&db, to - Duration::days(91), to, "").unwrap();
+    assert_eq!(fast.call_count, 11, "待重建小时应使用含补采数据的调用明细");
     drop(guard);
 
     assert!(perfrollup::rebuild_dirty_hours(&db, 48).unwrap() >= 1);
@@ -883,24 +887,73 @@ fn cancelled_full_rebuild_does_not_write_version_key() {
 }
 
 #[test]
-fn fast_path_range_cap_is_90_days() {
+fn fast_path_covers_a_leap_year() {
     let (_dir, db) = test_db("range-cap");
     seed_calls(&db, -1, 10);
+    seed_calls(&db, -24 * 180, 20);
+    for offset in [-1, -24 * 180] {
+        let hour = current_hour() + Duration::hours(offset);
+        perfrollup::rebuild(&db, hour, hour + Duration::hours(1)).unwrap();
+    }
     let to = Utc::now();
-    let from_90 = to - Duration::days(90);
-    assert!(
-        perfrollup::fast_hours(&db, from_90, to, "")
-            .unwrap()
-            .is_some(),
-        "90 天内应走快路径"
-    );
-    let from_91 = to - Duration::days(91);
-    assert!(
-        perfrollup::fast_hours(&db, from_91, to, "")
-            .unwrap()
-            .is_none(),
-        "超过 90 天应回退明细"
-    );
+    for (days, count) in [(90, 10), (91, 10), (365, 30), (366, 30)] {
+        let from = to - Duration::days(days);
+        let agg = fast_agg(&db, from, to, "").expect("一年内应走快路径");
+        assert_eq!(agg.call_count, count, "{days} 天范围不应丢失或重复计数");
+    }
+    assert!(fast_agg(&db, to - Duration::days(367), to, "").is_none());
+}
+
+#[test]
+fn heatmap_detail_aggregates_usage_without_duplicating_calls() {
+    let (_dir, db) = test_db("heatmap-usage-join");
+    seed_calls(&db, -4, 1);
+    seed_extra_call(&db, -4, "call-without-usage");
+    let hour = current_hour() - Duration::hours(4);
+    {
+        let conn = db.conn();
+        conn.execute(
+            "UPDATE usage_events SET input_tokens = 0, output_tokens = NULL
+             WHERE event_id = 'ue--4-0'",
+            [],
+        )
+        .unwrap();
+    }
+    let usage = json!({
+        "event_id": "usage-second", "schema_version": 1,
+        "node_id": "n1", "collector_id": "c1", "source_id": "s1", "client_id": "codex",
+        "adapter_id": "codex", "adapter_version": "0.1.0", "model_call_id": "call--4-0",
+        "timestamp": (hour + Duration::minutes(1)).to_rfc3339(),
+        "provider_normalized": "openai", "model_normalized": "gpt-5.6-sol",
+        "usage": {"input": 5, "cache_read": 20},
+        "cost": {"calculated_micro_usd": 991, "reported_micro_usd": 33},
+        "quality": {"usage_source": "reported", "granularity": "call", "confidence": 1.0},
+    });
+    db.insert_usage(&usage, "n1:sess--4").unwrap();
+    db.conn()
+        .execute(
+            "UPDATE model_calls SET calculated_cost_micro_usd = 23, reported_cost_micro_usd = NULL
+             WHERE id = 'call--4-0'",
+            [],
+        )
+        .unwrap();
+
+    let result = perfrollup::scan_heatmap_grouped(
+        &db,
+        hour,
+        hour + Duration::hours(1),
+        "AND model_normalized = ?3",
+        &[SqlValue::Text("gpt-5.6-sol".into())],
+    )
+    .unwrap();
+    let cell = &result[&perfrollup::hour_bucket(hour)];
+    assert_eq!(cell.model_calls, 2);
+    assert_eq!(cell.duration_ms, 100 + 333);
+    assert_eq!(cell.input_tokens, 5 + 1000);
+    assert_eq!(cell.output_tokens, 200 + 200);
+    assert_eq!(cell.cache_read_tokens, 100 + 20);
+    assert_eq!(cell.calculated_cost, 23);
+    assert_eq!(cell.reported_cost, 33);
 }
 
 #[test]
@@ -992,42 +1045,41 @@ fn fast_path_does_not_wait_for_writer_connection() {
 }
 
 #[test]
-fn fast_path_over_90_days_with_archived_range_returns_error() {
+fn fast_path_over_366_days_with_archived_range_returns_error() {
     let (_dir, db) = test_db("range-cap-archived");
     seed_calls(&db, -1, 10);
     let to = Utc::now();
-    let from_91 = to - Duration::days(91);
+    let from_367 = to - Duration::days(367);
     let watermark = (to - Duration::days(60)).to_rfc3339();
     db.setting_set(metria_hub::archive::KEY_ARCHIVE_WATERMARK, &watermark)
         .unwrap();
 
     assert!(
-        perfrollup::fast_hours(&db, from_91, to, "").is_err(),
-        "超过 90 天且包含归档区间必须返回错误，不能静默回退到已归档明细"
+        perfrollup::fast_hours(&db, from_367, to, "").is_err(),
+        "超过 366 天且包含归档区间必须返回错误，不能静默回退到已归档明细"
     );
 
-    let early_watermark = (from_91 - Duration::days(1)).to_rfc3339();
+    let early_watermark = (from_367 - Duration::days(1)).to_rfc3339();
     db.setting_set(metria_hub::archive::KEY_ARCHIVE_WATERMARK, &early_watermark)
         .unwrap();
     assert!(
-        perfrollup::fast_hours(&db, from_91, to, "")
+        perfrollup::fast_hours(&db, from_367, to, "")
             .unwrap()
             .is_none(),
         "完全位于水位之后的超长范围仍可回退明细"
     );
 
-    // 水位落在 from_91 所在小时内但早于 from_91：旧 floor 判断会误报，
-    // 原始水位判断应允许回退明细。
+    // 水位落在起点所在小时内且早于起点，原始水位判断应允许回退明细。
     let to_aligned = current_hour() + Duration::minutes(30) + Duration::seconds(30);
-    let from_91_aligned = to_aligned - Duration::days(91);
-    let in_hour_watermark = from_91_aligned - Duration::minutes(10);
+    let from_367_aligned = to_aligned - Duration::days(367);
+    let in_hour_watermark = from_367_aligned - Duration::minutes(10);
     db.setting_set(
         metria_hub::archive::KEY_ARCHIVE_WATERMARK,
         &in_hour_watermark.to_rfc3339(),
     )
     .unwrap();
     assert!(
-        perfrollup::fast_hours(&db, from_91_aligned, to_aligned, "")
+        perfrollup::fast_hours(&db, from_367_aligned, to_aligned, "")
             .unwrap()
             .is_none(),
         "from 在原始水位之后、整点 floor 之前时不得误报归档"
@@ -1113,6 +1165,25 @@ fn fast_path_storage_error_with_archived_range_returns_error() {
         perfrollup::fast_hours(&db, hour, hour + Duration::hours(1), "").is_err(),
         "归档区间内读取失败必须返回错误，不能回退到已删除明细"
     );
+}
+
+#[test]
+fn archived_fast_path_cannot_fall_back_when_unarchived_tail_query_fails() {
+    let (_dir, db) = test_db("archive-tail-error");
+    let hour = current_hour() - Duration::hours(4);
+    let end = hour + Duration::hours(1);
+    seed_calls(&db, -4, 10);
+    perfrollup::rebuild(&db, hour, end).unwrap();
+    db.setting_set(
+        metria_hub::archive::KEY_ARCHIVE_WATERMARK,
+        &end.to_rfc3339(),
+    )
+    .unwrap();
+    db.conn()
+        .execute("ALTER TABLE model_calls RENAME TO unavailable_calls", [])
+        .unwrap();
+    let err = perfrollup::fast_hours(&db, hour, end + Duration::minutes(15), "").unwrap_err();
+    assert!(err.to_string().contains("尾部明细失败且范围包含已归档明细"));
 }
 
 #[test]
