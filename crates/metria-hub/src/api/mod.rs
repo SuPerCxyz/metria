@@ -310,7 +310,7 @@ impl HandlerStages {
     }
 }
 
-/// 读连接等待包含在各阶段内。耗时从提交 blocking 任务开始计，入口耗时由请求侧另测。
+/// 读连接等待包含在各阶段内。总耗时止于同步工作完成，客户端断开后仍可记录。
 pub(crate) async fn run_blocking_with_stages<F>(label: &'static str, f: F) -> Response
 where
     F: FnOnce(&mut HandlerStages) -> Response + Send + 'static,
@@ -320,29 +320,29 @@ where
         let entered = Instant::now();
         let mut stages = HandlerStages::default();
         let (response, read) = measure_read_connections(|| f(&mut stages));
-        (response, entered - started, entered.elapsed(), read, stages)
+        let run = entered.elapsed();
+        let queue = entered - started;
+        let elapsed = queue + run;
+        if elapsed >= Duration::from_millis(500) {
+            tracing::warn!(
+                label,
+                elapsed_ms = elapsed.as_millis() as u64,
+                blocking_queue_ms = queue.as_millis() as u64,
+                blocking_run_ms = run.as_millis() as u64,
+                read_connection_wait_ms = read.wait.as_millis() as u64,
+                read_connection_acquisitions = read.acquisitions,
+                read_connection_writer_fallbacks = read.writer_fallbacks,
+                stages_ms = ?stages.0,
+                "slow blocking handler"
+            );
+        }
+        response
     })
     .await;
-    let elapsed = started.elapsed();
     match result {
-        Ok((response, queue, run, read, stages)) => {
-            if elapsed >= Duration::from_millis(500) {
-                tracing::warn!(
-                    label,
-                    elapsed_ms = elapsed.as_millis() as u64,
-                    blocking_queue_ms = queue.as_millis() as u64,
-                    blocking_run_ms = run.as_millis() as u64,
-                    read_connection_wait_ms = read.wait.as_millis() as u64,
-                    read_connection_acquisitions = read.acquisitions,
-                    read_connection_writer_fallbacks = read.writer_fallbacks,
-                    stages_ms = ?stages.0,
-                    "slow blocking handler"
-                );
-            }
-            response
-        }
+        Ok(response) => response,
         Err(e) => {
-            tracing::warn!(label, elapsed_ms = elapsed.as_millis() as u64, error = %e, "blocking handler failed");
+            tracing::warn!(label, elapsed_ms = started.elapsed().as_millis() as u64, error = %e, "blocking handler failed");
             json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "blocking_task_failed",
@@ -1611,6 +1611,93 @@ async fn sse_stream(
         axum::http::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+#[cfg(test)]
+mod blocking_log_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    #[derive(Default)]
+    struct TimingLog {
+        fixture: bool,
+        elapsed: u64,
+        queued: u64,
+        running: u64,
+    }
+
+    impl Visit for TimingLog {
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "label" {
+                self.fixture = value == "cancelled_handler_fixture";
+            }
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            match field.name() {
+                "elapsed_ms" => self.elapsed = value,
+                "blocking_queue_ms" => self.queued = value,
+                "blocking_run_ms" => self.running = value,
+                _ => {}
+            }
+        }
+    }
+
+    struct SlowLogs(mpsc::Sender<TimingLog>);
+
+    impl Subscriber for SlowLogs {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.is_event() && metadata.fields().field("blocking_run_ms").is_some()
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut timing = TimingLog::default();
+            event.record(&mut timing);
+            if timing.fixture {
+                let _ = self.0.send(timing);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_blocking_task_logs_after_request_is_cancelled() {
+        let (logs, observed) = mpsc::channel();
+        tracing::subscriber::set_global_default(SlowLogs(logs)).unwrap();
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (finish, release) = mpsc::channel();
+        let request = tokio::spawn(run_blocking_with_stages(
+            "cancelled_handler_fixture",
+            move |_| {
+                started.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(3)).unwrap();
+                StatusCode::OK.into_response()
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        request.abort();
+        assert!(request.await.is_err_and(|error| error.is_cancelled()));
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        finish.send(()).unwrap();
+        let log = observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(log.running >= 500);
+        assert!((log.queued + log.running..=log.queued + log.running + 1).contains(&log.elapsed));
+    }
 }
 
 #[cfg(test)]

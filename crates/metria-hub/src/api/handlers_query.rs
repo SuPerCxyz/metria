@@ -485,7 +485,9 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         };
         phase = stages.record("call_duration", phase);
         // 会话/消息/工具按“窗口内的活动与明细”统计，而不是按会话开始时间归属。
-        let activity = overview_activity(&c, &p, from, to, activity_archived);
+        let activity = overview_activity(&c, &p, from, to, activity_archived, |stage| {
+            phase = stages.record(stage, phase);
+        });
         // Option 直接落 JSON：归档区间为 null（诚实标注「已归档，不可计算」），
         // 否则是真实数值；绝不把不可算写成 0。
         let opt_json = |v: Option<i64>| {
@@ -502,7 +504,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         body["activity_archived_before"] = activity_archived_before
             .map(serde_json::Value::from)
             .unwrap_or(serde_json::Value::Null);
-        phase = stages.record("activity", phase);
+        phase = stages.record("activity_response", phase);
         body["freshness"] = freshness_summary(&c, &p);
         phase = stages.record("freshness", phase);
         // S3.9：缓存读取节省费用 = 范围内各模型 cache_read_tokens × 匹配规则的缓存读取单价。
@@ -4541,6 +4543,7 @@ fn overview_activity(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     archived: bool,
+    mut record: impl FnMut(&'static str),
 ) -> OverviewActivity {
     let (session_filter, session_fargs) = range_filter_sessions(p);
 
@@ -4566,6 +4569,7 @@ fn overview_activity(
         } else {
             None
         };
+        record("activity_archived");
         return OverviewActivity {
             sessions,
             active_sessions: None,
@@ -4588,33 +4592,39 @@ fn overview_activity(
     } else {
         ""
     };
-    let sessions_raw = c
+    // 互斥窗口避免活跃会话和时长分别回表读取整个历史范围。仅当 last_activity_at
+    // 缺失时才可使用 ended_at 优先的 028 表达式，两种 COALESCE 顺序在该分支等价。
+    let (sessions, active_sessions, overlap_count, overlap_ms) = c
         .query_row(
             &format!(
-                "SELECT COUNT(*) FROM sessions s
-                 WHERE s.started_at >= ?1 AND s.started_at < ?2 {session_filter}
-                   AND s.parent_session_id IS NULL"
+                "WITH matching_sessions(started_at, activity_at, starts_in_range) AS (
+                    SELECT s.started_at, COALESCE(s.last_activity_at, s.ended_at, s.started_at), 1
+                    FROM sessions s WHERE s.started_at >= ?1 AND s.started_at < ?2
+                        {session_filter} AND s.parent_session_id IS NULL
+                    UNION ALL
+                    SELECT s.started_at, s.last_activity_at, 0
+                    FROM sessions s WHERE s.started_at < MIN(?1, ?2) AND s.last_activity_at >= ?1
+                        {session_filter} AND s.parent_session_id IS NULL
+                    UNION ALL
+                    SELECT s.started_at, COALESCE(s.ended_at, s.last_activity_at, s.started_at), 0
+                    FROM sessions s WHERE s.started_at < MIN(?1, ?2) AND s.last_activity_at IS NULL
+                        AND COALESCE(s.ended_at, s.last_activity_at, s.started_at) >= ?1
+                        {session_filter} AND s.parent_session_id IS NULL
+                )
+                SELECT COALESCE(SUM(starts_in_range),0), COUNT(*),
+                       COALESCE(SUM(activity_at > ?1),0), COALESCE(SUM(CASE
+                           WHEN activity_at > ?1
+                            AND julianday(MIN(activity_at, ?2)) > julianday(MAX(started_at, ?1))
+                           THEN CAST((julianday(MIN(activity_at, ?2))
+                                    - julianday(MAX(started_at, ?1))) * 86400000 AS INTEGER)
+                           ELSE 0 END),0)
+                FROM matching_sessions"
             ),
             params_from_iter(range_args(&from, &to, session_fargs.clone())),
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)?, r.get(3)?)),
         )
-        .unwrap_or(0);
-    let sessions_value = Some(sessions_raw);
-    // 活跃会话：窗口内新建，或窗口之前开始但在窗口内仍有活动。
-    let active_sessions_raw = c
-        .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM sessions s
-                 WHERE ((s.started_at >= ?1 AND s.started_at < ?2)
-                    OR (s.started_at < ?2
-                        AND COALESCE(s.last_activity_at, s.ended_at, s.started_at) >= ?1)) {session_filter}
-                   AND s.parent_session_id IS NULL"
-            ),
-            params_from_iter(range_args(&from, &to, session_fargs.clone())),
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0);
-    let active_sessions_value = Some(active_sessions_raw);
+        .unwrap_or((0, 0, 0, None));
+    record("activity_sessions");
     let messages_raw = c
         .query_row(
             &format!(
@@ -4625,7 +4635,7 @@ fn overview_activity(
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0);
-    let messages_value = Some(messages_raw);
+    record("activity_messages");
     let user_messages_raw = c
         .query_row(
             &format!(
@@ -4637,43 +4647,24 @@ fn overview_activity(
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0);
-    let user_messages_value = Some(user_messages_raw);
+    record("activity_user_messages");
     let tools_raw = c
         .query_row(
             &format!(
                 "SELECT COUNT(*) FROM tool_events t{tools_join}
                  WHERE t.started_at >= ?1 AND t.started_at < ?2 {session_filter}"
             ),
-            params_from_iter(range_args(&from, &to, session_fargs.clone())),
+            params_from_iter(range_args(&from, &to, session_fargs)),
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0);
-    let tools_value = Some(tools_raw);
-    // 与窗口重叠的会话跨度（裁剪到窗口边界），允许会话之间重叠。
-    let (overlap_count, overlap_ms) = c
-        .query_row(
-            &format!(
-                "SELECT COUNT(*), COALESCE(SUM(
-                    CASE WHEN julianday(MIN(COALESCE(s.last_activity_at, s.ended_at, s.started_at), ?2))
-                              > julianday(MAX(s.started_at, ?1))
-                         THEN CAST((julianday(MIN(COALESCE(s.last_activity_at, s.ended_at, s.started_at), ?2))
-                                  - julianday(MAX(s.started_at, ?1))) * 86400000 AS INTEGER)
-                         ELSE 0 END),0)
-                 FROM sessions s
-                 WHERE s.started_at < ?2
-                   AND COALESCE(s.last_activity_at, s.ended_at, s.started_at) > ?1 {session_filter}
-                   AND s.parent_session_id IS NULL"
-            ),
-            params_from_iter(range_args(&from, &to, session_fargs)),
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
-        )
-        .unwrap_or((0, None));
+    record("activity_tools");
     OverviewActivity {
-        sessions: sessions_value,
-        active_sessions: active_sessions_value,
-        messages: messages_value,
-        user_messages: user_messages_value,
-        tools: tools_value,
+        sessions: Some(sessions),
+        active_sessions: Some(active_sessions),
+        messages: Some(messages_raw),
+        user_messages: Some(user_messages_raw),
+        tools: Some(tools_raw),
         session_duration_ms: if overlap_count > 0 { overlap_ms } else { None },
     }
 }
