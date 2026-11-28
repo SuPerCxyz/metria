@@ -13,10 +13,11 @@ use metria_storage::rusqlite::{params, params_from_iter, types::Value as SqlValu
 use metria_storage::StorageError;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::api::{
     add_exclusions, decode_cursor, encode_cursor, json_err, parse_range, range_args, range_filter,
-    run_blocking_labeled, AppState, RangeParams,
+    run_blocking_labeled, run_blocking_with_stages, AppState, RangeParams,
 };
 use crate::db::HubDb;
 use crate::q;
@@ -172,10 +173,11 @@ fn attach_usage_costs(c: &metria_storage::rusqlite::Connection, calls: &mut [ser
 }
 
 pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangeParams>) -> Response {
-    run_blocking_labeled("overview", move || {
+    run_blocking_with_stages("overview", move |stages| {
         let (from, to) = parse_range(&p);
         let (filter, fargs) = range_filter(&p);
         let (call_filter, call_fargs) = range_filter_usage(&p);
+        let mut phase = Instant::now();
         // 时长相关统计统一来自同一份聚合：完整小时读小时级预聚合、带维度筛选或预聚合
         // 缺桶时回退明细。必须在取得连接锁之前计算——内部会自行取锁，Mutex 不可重入。
         let perf_agg: Option<crate::perfrollup::PerfHour> =
@@ -186,6 +188,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                 )
                 .ok(),
                 Err(e) => {
+                    stages.record("performance_aggregate", phase);
                     tracing::warn!(%e, "overview 性能预聚合不可用");
                     return json_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -194,6 +197,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                     );
                 }
             };
+        phase = stages.record("performance_aggregate", phase);
         // 归档水位决定活动类字段能否从明细算出；走只读连接读取，不抢写连接。
         let archived_before = crate::archive::watermark_read(&st.db);
         let activity_archived = archived_before
@@ -206,7 +210,9 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         } else {
             None
         };
+        phase = stages.record("archive_watermark", phase);
         let c = st.db.read_conn();
+        phase = stages.record("summary_connection", phase);
         // rollup 按 UTC 整点分桶：完整小时读 rollup，两端不完整小时用原始明细补齐，
         // 否则范围起点非整点时会把当前小时整桶丢弃（表现为卡片为 0）。
         let (h_from, h_to) = full_hour_bounds(from, to);
@@ -243,6 +249,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
             tracing::error!(%e, "overview 查询失败");
             serde_json::json!({})
         });
+        phase = stages.record("rollup_totals", phase);
         add_overview_raw_edges(
             &mut body,
             &c,
@@ -254,6 +261,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
             &call_filter,
             &call_fargs,
         );
+        phase = stages.record("edge_totals", phase);
         body["nodes"] = c
             .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
@@ -424,6 +432,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                 .unwrap_or(0)
                 .into(),
         };
+        phase = stages.record("counts_and_pricing_coverage", phase);
         // D1/D2：合计与平均按窗口裁剪，与「会话总时长」的边界裁剪口径一致。
         // `to` 不早于当前时刻时（今天/近 7 天等常用范围）没有调用能跨越窗口终点——
         // duration_ms 在调用完成后才写入、完成时刻 ≤ 当前时刻——裁剪是空操作，直接用
@@ -474,6 +483,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
             Some((sum, count)) if count > 0 => serde_json::json!(sum),
             _ => serde_json::Value::Null,
         };
+        phase = stages.record("call_duration", phase);
         // 会话/消息/工具按“窗口内的活动与明细”统计，而不是按会话开始时间归属。
         let activity = overview_activity(&c, &p, from, to, activity_archived);
         // Option 直接落 JSON：归档区间为 null（诚实标注「已归档，不可计算」），
@@ -492,7 +502,9 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         body["activity_archived_before"] = activity_archived_before
             .map(serde_json::Value::from)
             .unwrap_or(serde_json::Value::Null);
+        phase = stages.record("activity", phase);
         body["freshness"] = freshness_summary(&c, &p);
+        phase = stages.record("freshness", phase);
         // S3.9：缓存读取节省费用 = 范围内各模型 cache_read_tokens × 匹配规则的缓存读取单价。
         // 通过已持有的读连接读缓存 Token 和价格规则，避免请求等待后台写事务。
         let cache_savings: i64 = {
@@ -510,8 +522,10 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                 ));
                 rows.filter_map(|r| r.ok()).collect()
             };
+            phase = stages.record("cache_read_tokens", phase);
             let rules = HubDb::load_all_rules_from(&c);
             drop(c);
+            phase = stages.record("pricing_rules", phase);
             let mut engine = metria_pricing::PricingEngine::new();
             for r in rules {
                 engine.add_rule(r);
@@ -535,6 +549,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
             total
         };
         body["cache_savings_micro_usd"] = serde_json::json!(cache_savings);
+        stages.record("cache_savings_calculation", phase);
         Json(body).into_response()
     })
     .await

@@ -14,11 +14,12 @@ use metria_protocol::{
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tower_http::trace::TraceLayer;
 
 use crate::config::HubConfig;
-use crate::db::HubDb;
+use crate::db::{measure_read_connections, HubDb};
 use metria_storage::rusqlite::params_from_iter;
 use metria_storage::rusqlite::types::Value as SqlValue;
 
@@ -231,19 +232,15 @@ async fn auth_mw(
         return next.run(req).await;
     }
     if path.starts_with("/api/v1/collectors/") || path == "/api/v1/events/batch" {
-        let tok = bearer(&headers).unwrap_or("");
-        if !check_collector_token(&st, tok) {
-            return json_err(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "collector token 无效",
-            );
-        }
-        // 注入 token 身份（如有），供 ingest_batch 校验 node/collector 关系与游标同步归属
-        if path == "/api/v1/events/batch" || path == "/api/v1/collectors/cursors" {
-            if let Some(identity) = resolve_collector_token(&st, tok) {
+        match authorize_collector(&st, bearer(&headers)).await {
+            Ok(Some(identity))
+                if path == "/api/v1/events/batch" || path == "/api/v1/collectors/cursors" =>
+            {
+                // 上传与游标同步均按已校验的 Collector 身份核对节点归属。
                 req.extensions_mut().insert(identity);
             }
+            Ok(_) => {}
+            Err(response) => return *response,
         }
         return next.run(req).await;
     }
@@ -299,20 +296,53 @@ pub(crate) async fn run_blocking_labeled<F>(label: &'static str, f: F) -> Respon
 where
     F: FnOnce() -> Response + Send + 'static,
 {
-    let started = std::time::Instant::now();
-    let result = tokio::task::spawn_blocking(f).await;
-    let elapsed = started.elapsed();
-    if elapsed >= std::time::Duration::from_millis(500) {
-        tracing::warn!(
-            label,
-            elapsed_ms = elapsed.as_millis() as u64,
-            "slow blocking handler"
-        );
+    run_blocking_with_stages(label, move |_| f()).await
+}
+
+#[derive(Default)]
+pub(crate) struct HandlerStages(Vec<(&'static str, u64)>);
+
+impl HandlerStages {
+    pub(crate) fn record(&mut self, name: &'static str, since: Instant) -> Instant {
+        let ended = Instant::now();
+        self.0.push((name, (ended - since).as_millis() as u64));
+        ended
     }
+}
+
+/// 读连接等待包含在各阶段内。耗时从提交 blocking 任务开始计，入口耗时由请求侧另测。
+pub(crate) async fn run_blocking_with_stages<F>(label: &'static str, f: F) -> Response
+where
+    F: FnOnce(&mut HandlerStages) -> Response + Send + 'static,
+{
+    let started = Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        let entered = Instant::now();
+        let mut stages = HandlerStages::default();
+        let (response, read) = measure_read_connections(|| f(&mut stages));
+        (response, entered - started, entered.elapsed(), read, stages)
+    })
+    .await;
+    let elapsed = started.elapsed();
     match result {
-        Ok(response) => response,
+        Ok((response, queue, run, read, stages)) => {
+            if elapsed >= Duration::from_millis(500) {
+                tracing::warn!(
+                    label,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    blocking_queue_ms = queue.as_millis() as u64,
+                    blocking_run_ms = run.as_millis() as u64,
+                    read_connection_wait_ms = read.wait.as_millis() as u64,
+                    read_connection_acquisitions = read.acquisitions,
+                    read_connection_writer_fallbacks = read.writer_fallbacks,
+                    stages_ms = ?stages.0,
+                    "slow blocking handler"
+                );
+            }
+            response
+        }
         Err(e) => {
-            tracing::warn!(label, error = %e, "blocking handler failed");
+            tracing::warn!(label, elapsed_ms = elapsed.as_millis() as u64, error = %e, "blocking handler failed");
             json_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "blocking_task_failed",
@@ -352,18 +382,6 @@ fn auth_user(st: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
     st.sessions.lock().unwrap().get(tok).cloned()
 }
 
-fn check_collector_token(st: &AppState, token: &str) -> bool {
-    if token.is_empty() {
-        return false;
-    }
-    if let Some(configured) = &st.collector_token {
-        if configured == token {
-            return true;
-        }
-    }
-    st.db.verify_collector_token(token).is_some()
-}
-
 /// Collector token 关联的身份（collector + node）。
 #[derive(Debug, Clone)]
 pub(crate) struct CollectorIdentity {
@@ -371,21 +389,41 @@ pub(crate) struct CollectorIdentity {
     pub node_id: String,
 }
 
-/// 解析 collector token → (collector_id, node_id)；env bootstrap token 无注册身份返回 None。
-fn resolve_collector_token(st: &AppState, token: &str) -> Option<CollectorIdentity> {
-    if token.is_empty() {
-        return None;
+/// 已配置的 bootstrap token 直接校验，注册 token 通过阻塞池读取绑定身份。
+async fn authorize_collector(
+    st: &AppState,
+    token: Option<&str>,
+) -> Result<Option<CollectorIdentity>, Box<Response>> {
+    let unauthorized = || {
+        Box::new(json_err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "collector token 无效",
+        ))
+    };
+    let Some(token) = token.filter(|token| !token.is_empty()) else {
+        return Err(unauthorized());
+    };
+    if st.collector_token.as_deref() == Some(token) {
+        return Ok(None);
     }
-    if let Some(configured) = &st.collector_token {
-        if configured == token {
-            return None;
+    let db = st.db.clone();
+    let token = token.to_owned();
+    match tokio::task::spawn_blocking(move || db.verify_collector_token(&token)).await {
+        Ok(Some((collector_id, node_id))) => Ok(Some(CollectorIdentity {
+            collector_id,
+            node_id,
+        })),
+        Ok(None) => Err(unauthorized()),
+        Err(error) => {
+            tracing::warn!(cancelled = error.is_cancelled(), "Collector 鉴权任务异常");
+            Err(Box::new(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "blocking_task_failed",
+                "Collector 鉴权任务失败",
+            )))
         }
     }
-    let (collector_id, node_id) = st.db.verify_collector_token(token)?;
-    Some(CollectorIdentity {
-        collector_id,
-        node_id,
-    })
 }
 
 fn publish_ingest(st: &AppState, kind: &str) {
@@ -1007,12 +1045,8 @@ async fn register(
     Json(req): Json<RegisterRequest>,
 ) -> Response {
     let tok = bearer(&headers).unwrap_or("");
-    if !check_collector_token(&st, tok) {
-        return json_err(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "collector token 无效",
-        );
+    if let Err(response) = authorize_collector(&st, Some(tok)).await {
+        return *response;
     }
     // 协议版本协商：不兼容直接拒绝，避免静默 schema 错配
     if req.protocol_version != metria_protocol::limits::PROTOCOL_VERSION {
@@ -1533,7 +1567,12 @@ async fn ingest_batch(State(st): State<AppState>, req: axum::extract::Request) -
         }
     }
 
-    Json(process_batch(&st, &batch, decompressed.len() as i64)).into_response()
+    let bytes = decompressed.len() as i64;
+    drop(decompressed);
+    run_blocking_labeled("ingest_batch", move || {
+        Json(process_batch(&st, &batch, bytes)).into_response()
+    })
+    .await
 }
 
 // ============ SSE ============

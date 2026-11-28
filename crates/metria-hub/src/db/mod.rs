@@ -3,12 +3,13 @@
 //! 会话引用统一为规范键 `{node_id}:{source_session_id}`，保证幂等与跨表 join。
 //! 所有事件 insert 方法返回 `bool`（是否新插入），用于幂等与 rollup 判定。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use metria_storage::rusqlite::{params, Connection, OptionalExtension};
@@ -25,6 +26,31 @@ pub mod traffic;
 struct ReadPool {
     conns: Vec<Mutex<Connection>>,
     next: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReadConnectionTiming {
+    pub wait: Duration,
+    pub acquisitions: usize,
+    pub writer_fallbacks: usize,
+}
+
+thread_local! {
+    static READ_CONNECTION_TIMING: Cell<Option<ReadConnectionTiming>> = const { Cell::new(None) };
+}
+
+/// 一次同步请求内汇总取连接耗时，阻塞线程复用时恢复上一层状态。
+pub(crate) fn measure_read_connections<T>(work: impl FnOnce() -> T) -> (T, ReadConnectionTiming) {
+    struct Restore(Option<ReadConnectionTiming>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_CONNECTION_TIMING.set(self.0);
+        }
+    }
+
+    let _restore = Restore(READ_CONNECTION_TIMING.replace(Some(ReadConnectionTiming::default())));
+    let result = work();
+    (result, READ_CONNECTION_TIMING.get().unwrap_or_default())
 }
 
 /// 查询连接：优先使用只读池，池未初始化时回退写连接。
@@ -215,13 +241,21 @@ impl HubDb {
 
     /// 只读查询连接；未初始化读池或连接被 poison 时回退写连接，保证旧测试可用。
     pub fn read_conn(&self) -> ReadConn<'_> {
-        if let Some(pool) = self.read_pool.get() {
+        let started = READ_CONNECTION_TIMING.get().map(|_| Instant::now());
+        let connection = self.read_pool.get().and_then(|pool| {
             let idx = pool.next.fetch_add(1, Ordering::Relaxed) % pool.conns.len();
-            if let Ok(guard) = pool.conns[idx].lock() {
-                return ReadConn::Pooled(guard);
+            pool.conns[idx].lock().ok().map(ReadConn::Pooled)
+        });
+        let connection = connection.unwrap_or_else(|| ReadConn::Writer(self.conn()));
+        if let Some(started) = started {
+            if let Some(mut timing) = READ_CONNECTION_TIMING.get() {
+                timing.wait += started.elapsed();
+                timing.acquisitions += 1;
+                timing.writer_fallbacks += usize::from(matches!(connection, ReadConn::Writer(_)));
+                READ_CONNECTION_TIMING.set(Some(timing));
             }
         }
-        ReadConn::Writer(self.conn())
+        connection
     }
 
     /// 在只读连接上执行闭包，便于只读 handler 统一取池。
