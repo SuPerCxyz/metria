@@ -98,7 +98,7 @@ docker compose -f docker/compose.full.yaml --profile demo --profile agent up -d
 docker build -f docker/Dockerfile --target hub -t metria:dev .
 
 # 多架构发布
-VERSION=v0.3.0
+VERSION=v0.4.1
 docker buildx build --platform linux/amd64,linux/arm64 --target hub \
   -t "ghcr.io/SuPerCxyz/metria:$VERSION" --push .
 
