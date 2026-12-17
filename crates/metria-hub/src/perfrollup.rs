@@ -367,10 +367,8 @@ impl PerfHour {
         Self::default()
     }
 
-    /// 消费一条 `model_calls` 明细；与 `/usage/performance` 的逐行逻辑完全一致。
-    ///
-    /// `total` 由调用方在解析前累加（保持「解析失败也计入 total_calls」的既有口径）。
-    pub fn observe_call(&mut self, row: &CallRow) {
+    /// 总览与完整性能统计共用的计数和时长口径。
+    fn observe_overview(&mut self, row: &CallRow) -> Option<DateTime<Utc>> {
         self.call_count += 1;
         // DISTINCT 与 Token 计数必须在解析 started_at 之前统计：对应的 SQL 不关心
         // 时间戳能否解析，先统计才能与 /overview 既有的 COUNT(DISTINCT) 结果一致。
@@ -402,23 +400,30 @@ impl PerfHour {
                 }
             }
         }
-        let started = match parse_ts(&row.started_at) {
-            Some(ts) => ts,
-            None => return,
-        };
+        let started = parse_ts(&row.started_at)?;
         if is_success(&row.status) {
             self.success += 1;
         } else {
             self.errors += 1;
         }
+        if let Some(value) = row.duration_ms {
+            self.duration.push(value);
+        }
+        Some(started)
+    }
+
+    /// 消费一条 `model_calls` 明细；与 `/usage/performance` 的逐行逻辑完全一致。
+    ///
+    /// `total` 由调用方在解析前累加（保持「解析失败也计入 total_calls」的既有口径）。
+    pub fn observe_call(&mut self, row: &CallRow) {
+        let Some(started) = self.observe_overview(row) else {
+            return;
+        };
         for (slot, value) in self.observed_bytes.iter_mut().zip(row.observed_bytes()) {
             if let Some(value) = value.filter(|value| *value >= 0) {
                 slot.0 += value;
                 slot.1 += 1;
             }
-        }
-        if let Some(value) = row.duration_ms {
-            self.duration.push(value);
         }
         let byte_at = row.first_byte_at.as_deref().and_then(parse_ts);
         let token_at = row.first_token_at.as_deref().and_then(parse_ts);
@@ -1112,7 +1117,27 @@ pub fn invalidate_hours(db: &HubDb, hours: &[DateTime<Utc>]) -> Result<usize, St
     if hours.is_empty() {
         return Ok(0);
     }
-    let min_bucket = match crate::archive::watermark_read(db) {
+    let guard = db.try_rebuild_guard();
+    let mut c = db.conn();
+    let tx =
+        c.transaction_with_behavior(metria_storage::rusqlite::TransactionBehavior::Immediate)?;
+    let count = invalidate_hours_with(&tx, hours, guard.is_some())?;
+    tx.commit()?;
+    Ok(count)
+}
+
+// 采集已持有写事务，归档水位及 dirty 标记必须和本次提交使用同一连接。
+pub(crate) fn invalidate_hours_with(
+    tx: &metria_storage::rusqlite::Transaction<'_>,
+    hours: &[DateTime<Utc>],
+    can_delete: bool,
+) -> Result<usize, StorageError> {
+    let watermark: Option<String> = tx.query_row(
+        "SELECT (SELECT value FROM settings WHERE key = ?1)",
+        [crate::archive::KEY_ARCHIVE_WATERMARK],
+        |r| r.get(0),
+    )?;
+    let min_bucket = match watermark {
         Some(raw) => match parse_ts(&raw) {
             Some(ts) => Some(ceil_hour(ts)),
             None => {
@@ -1140,9 +1165,6 @@ pub fn invalidate_hours(db: &HubDb, hours: &[DateTime<Utc>]) -> Result<usize, St
 
     // 与归档/全量重建互斥：拿不到 guard 时只登记 dirty，不删除现有 rollup；
     // 下一轮 dirty 重建会整体替换，避免归档推进后既无 rollup 又无明细。
-    let guard = db.try_rebuild_guard();
-    let c = db.conn();
-    let tx = c.unchecked_transaction().map_err(StorageError::from)?;
     let marked_at = Utc::now().to_rfc3339();
     {
         let mut mark = tx.prepare(
@@ -1153,13 +1175,12 @@ pub fn invalidate_hours(db: &HubDb, hours: &[DateTime<Utc>]) -> Result<usize, St
         for hour in &unique {
             let bucket = hour_bucket(*hour);
             mark.execute(params![bucket, marked_at])?;
-            if guard.is_some() {
+            if can_delete {
                 delete.execute([bucket])?;
             }
         }
     }
-    tx.commit().map_err(StorageError::from)?;
-    if guard.is_none() {
+    if !can_delete {
         debug!("失效小时只登记 dirty：重建 guard 被占用，保留现有 rollup");
     }
     Ok(unique.len())
@@ -1400,7 +1421,53 @@ pub fn scan_calls(
     Ok(acc)
 }
 
-/// 性能、延迟和概览的明细回退只需要调用本身的指标。
+/// 带筛选的总览只读取计数、分位数和计价覆盖所需列。同一次遍历求窗口裁剪时长，
+/// 避免读取首字节、字节数等其他性能指标后再逐行回表计算时长。
+pub(crate) fn scan_overview_calls(
+    db: &HubDb,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    filter: &str,
+    args: &[SqlValue],
+) -> Result<(PerfHour, (i64, i64)), StorageError> {
+    let mut agg = PerfHour::new();
+    let mut clipped = (0_i64, 0_i64);
+    let c = db.read_conn();
+    let mut stmt = c.prepare(&format!(
+        "SELECT started_at, duration_ms, status, client_id, model_normalized,
+                project_id, provider_normalized,
+                (input_tokens IS NOT NULL OR output_tokens IS NOT NULL),
+                (cache_read_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL OR reasoning_tokens IS NOT NULL),
+                (reported_cost_micro_usd IS NOT NULL OR calculated_cost_micro_usd IS NOT NULL OR estimated_cost_micro_usd IS NOT NULL),
+                CAST(MIN(duration_ms, ROUND((julianday(?2) - julianday(started_at)) * 86400000.0)) AS INTEGER)
+         FROM model_calls WHERE started_at >= ?1 AND started_at < ?2 {filter}"
+    ))?;
+    let mut rows = stmt.query(params_from_iter(bind_range(from, to, args)))?;
+    while let Some(row) = rows.next()? {
+        let has_token_pair = row.get(7)?;
+        agg.observe_overview(&CallRow {
+            started_at: row.get(0)?,
+            duration_ms: row.get(1)?,
+            status: row.get(2)?,
+            client_id: row.get(3)?,
+            model_normalized: row.get(4)?,
+            project_id: row.get(5)?,
+            provider_normalized: row.get(6)?,
+            has_token_pair,
+            has_tokens: has_token_pair || row.get(8)?,
+            has_any_cost: row.get(9)?,
+            ..Default::default()
+        });
+        if let Some(ms) = row.get::<_, Option<i64>>(10)? {
+            clipped.0 = clipped.0.saturating_add(ms);
+            clipped.1 += 1;
+        }
+    }
+    agg.finalize();
+    Ok((agg, clipped))
+}
+
+/// 性能与延迟的明细回退只需要调用本身的指标。
 pub(crate) fn scan_call_performance(
     db: &HubDb,
     from: DateTime<Utc>,
@@ -1491,7 +1558,10 @@ pub fn scan_heatmap_grouped(
                     SUM(CASE WHEN m.calculated_cost_micro_usd IS NULL THEN u.calculated_cost_micro_usd END)),
                 COALESCE(m.estimated_cost_micro_usd,
                     SUM(CASE WHEN m.estimated_cost_micro_usd IS NULL THEN u.estimated_cost_micro_usd END))
-         FROM (SELECT * FROM model_calls WHERE started_at >= ?1 AND started_at < ?2 {extra_filter}) m
+         FROM (SELECT id, started_at, duration_ms, input_tokens, output_tokens,
+                      cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                      reported_cost_micro_usd, calculated_cost_micro_usd, estimated_cost_micro_usd
+               FROM model_calls WHERE started_at >= ?1 AND started_at < ?2 {extra_filter}) m
          LEFT JOIN usage_events u ON u.model_call_id = m.id
          GROUP BY m.started_at, m.id"
     );

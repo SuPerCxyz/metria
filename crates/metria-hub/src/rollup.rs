@@ -243,6 +243,17 @@ impl HubDb {
         if events.is_empty() {
             return Ok(());
         }
+        let c = self.conn();
+        let tx = c.unchecked_transaction()?;
+        Self::rollup_events_with(&tx, events)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn rollup_events_with(
+        tx: &metria_storage::rusqlite::Transaction<'_>,
+        events: &[(&str, &Value)],
+    ) -> Result<(), StorageError> {
         let mut hourly: HashMap<(String, RollupDims), RollupDelta> = HashMap::new();
         let mut daily: HashMap<(String, RollupDims), RollupDelta> = HashMap::new();
         for (kind, v) in events {
@@ -267,8 +278,6 @@ impl HubDb {
             return Ok(());
         }
 
-        let c = self.conn();
-        let tx = c.unchecked_transaction().map_err(StorageError::from)?;
         for (table, buckets) in [("hourly_rollups", &hourly), ("daily_rollups", &daily)] {
             if buckets.is_empty() {
                 continue;
@@ -346,7 +355,6 @@ impl HubDb {
                 .map_err(StorageError::from)?;
             }
         }
-        tx.commit().map_err(StorageError::from)?;
         Ok(())
     }
 

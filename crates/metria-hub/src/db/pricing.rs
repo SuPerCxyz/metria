@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use metria_storage::rusqlite::params;
 use metria_storage::StorageError;
 use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 
 use super::HubDb;
 
@@ -154,74 +155,138 @@ impl HubDb {
     pub(crate) fn load_all_rules_from(
         c: &metria_storage::rusqlite::Connection,
     ) -> Vec<metria_core::model::PricingRule> {
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = c.prepare(
-            "SELECT id, snapshot_id, source, channel, provider_pattern, model_pattern, client_pattern, input_price, output_price, cache_read_price, cache_write_price, reasoning_price, request_price, priority, enabled, effective_from, effective_to, metadata FROM pricing_rules WHERE enabled = 1",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<i64>>(7)?,
-                    r.get::<_, Option<i64>>(8)?,
-                    r.get::<_, Option<i64>>(9)?,
-                    r.get::<_, Option<i64>>(10)?,
-                    r.get::<_, Option<i64>>(11)?,
-                    r.get::<_, Option<i64>>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, Option<String>>(15)?,
-                    r.get::<_, Option<String>>(16)?,
-                    r.get::<_, String>(17)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    let (id, snapshot_id, source, channel, provider, model, input, output, cr, cw, rea, request, priority, effective_from, effective_to, metadata) = row;
-                    out.push(metria_core::model::PricingRule {
-                        id: metria_core::model::Id::parse(&id).unwrap_or_default(),
-                        snapshot_id: snapshot_id.and_then(|s| metria_core::model::Id::parse(&s).ok()),
-                        source: match source.as_str() {
-                            "user_override" => metria_core::model::PricingSource::UserOverride,
-                            "openrouter_catalog" => metria_core::model::PricingSource::OpenRouterCatalog,
-                            "litellm_catalog" => metria_core::model::PricingSource::LiteLlmCatalog,
-                            "custom_http_catalog" => metria_core::model::PricingSource::CustomHttpCatalog,
-                            _ => metria_core::model::PricingSource::UserOverride,
-                        },
-                        channel: match channel.as_str() {
-                            "openrouter" => metria_core::model::PricingChannel::OpenRouter,
-                            "litellm" => metria_core::model::PricingChannel::LiteLlm,
-                            "custom" => metria_core::model::PricingChannel::Custom,
-                            _ => metria_core::model::PricingChannel::VendorDirect,
-                        },
-                        provider_pattern: provider,
-                        model_pattern: model,
-                        client_pattern: "*".to_string(),
-                        region_pattern: None,
-                        service_tier: None,
-                        currency: "usd".into(),
-                        unit: "per_million_tokens".into(),
-                        input_price: input,
-                        output_price: output,
-                        cache_read_price: cr,
-                        cache_write_price: cw,
-                        reasoning_price: rea,
-                        request_price: request,
-                        effective_from: parse_rule_time(effective_from),
-                        effective_to: parse_rule_time(effective_to),
-                        priority,
-                        enabled: true,
-                        metadata: serde_json::from_str(&metadata)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                        created_at: Utc::now(),
-                        updated_at: Utc::now(),
-                    });
+        Self::read_rules(c, None)
+            .unwrap_or_default()
+            .into_values()
+            .collect()
+    }
+
+    /// 精确规则由 030 索引定位，通配符仍由价格引擎判定。沿别名补取目标，
+    /// 按 rowid 恢复同优先级规则顺序，并避免循环别名反复读取。
+    pub(crate) fn rules_for_models<'a>(
+        c: &metria_storage::rusqlite::Connection,
+        models: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<metria_core::model::PricingRule>, StorageError> {
+        let mut pending = HashSet::new();
+        for name in models {
+            pending.extend(metria_pricing::model_match_candidates(name));
+            pending.insert("*".to_string());
+        }
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 多层别名和目录规则必须来自同一快照。上传路径已在批次事务内。
+        let snapshot = c
+            .is_autocommit()
+            .then(|| c.unchecked_transaction())
+            .transpose()?;
+        let mut seen = HashSet::new();
+        let mut rules = BTreeMap::new();
+        while !pending.is_empty() {
+            let batch = Self::read_rules(c, Some(&pending))?;
+            seen.extend(pending.drain());
+            for rule in batch.values() {
+                if let Some(target) = rule
+                    .metadata
+                    .get("price_equivalent_to")
+                    .and_then(Value::as_str)
+                {
+                    pending.extend(
+                        metria_pricing::model_match_candidates(target)
+                            .into_iter()
+                            .filter(|name| !seen.contains(name)),
+                    );
                 }
             }
+            rules.extend(batch);
         }
-        out
+        if let Some(tx) = snapshot {
+            tx.commit()?;
+        }
+        Ok(rules.into_values().collect())
+    }
+
+    fn read_rules(
+        c: &metria_storage::rusqlite::Connection,
+        candidates: Option<&HashSet<String>>,
+    ) -> Result<BTreeMap<i64, metria_core::model::PricingRule>, StorageError> {
+        use metria_core::model::{Id, PricingChannel, PricingRule, PricingSource};
+        let mut sql = String::from(
+            "SELECT rowid, id, snapshot_id, source, channel, provider_pattern, model_pattern,
+                    input_price, output_price, cache_read_price, cache_write_price, reasoning_price,
+                    request_price, priority, effective_from, effective_to, metadata
+             FROM pricing_rules WHERE enabled = 1",
+        );
+        if candidates.is_some() {
+            sql.push_str(" AND CASE WHEN model_pattern GLOB '*[?*]*' OR model_pattern GLOB '*[^!-~]*'
+                              THEN '*' ELSE lower(model_pattern) END IN (SELECT value FROM json_each(?1))");
+        }
+        let bindings = candidates.map(|names| serde_json::json!(names).to_string());
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map(metria_storage::rusqlite::params_from_iter(bindings), |r| {
+            Ok((
+                r.get(0)?,
+                PricingRule {
+                    id: Id::parse(&r.get::<_, String>(1)?).unwrap_or_default(),
+                    snapshot_id: r
+                        .get::<_, Option<String>>(2)?
+                        .and_then(|id| Id::parse(&id).ok()),
+                    source: match r.get::<_, String>(3)?.as_str() {
+                        "openrouter_catalog" => PricingSource::OpenRouterCatalog,
+                        "litellm_catalog" => PricingSource::LiteLlmCatalog,
+                        "custom_http_catalog" => PricingSource::CustomHttpCatalog,
+                        _ => PricingSource::UserOverride,
+                    },
+                    channel: match r.get::<_, String>(4)?.as_str() {
+                        "openrouter" => PricingChannel::OpenRouter,
+                        "litellm" => PricingChannel::LiteLlm,
+                        "custom" => PricingChannel::Custom,
+                        _ => PricingChannel::VendorDirect,
+                    },
+                    provider_pattern: r.get(5)?,
+                    model_pattern: r.get(6)?,
+                    client_pattern: "*".to_string(),
+                    region_pattern: None,
+                    service_tier: None,
+                    currency: "usd".into(),
+                    unit: "per_million_tokens".into(),
+                    input_price: r.get(7)?,
+                    output_price: r.get(8)?,
+                    cache_read_price: r.get(9)?,
+                    cache_write_price: r.get(10)?,
+                    reasoning_price: r.get(11)?,
+                    request_price: r.get(12)?,
+                    priority: r.get(13)?,
+                    enabled: true,
+                    effective_from: parse_rule_time(r.get(14)?),
+                    effective_to: parse_rule_time(r.get(15)?),
+                    metadata: serde_json::from_str(&r.get::<_, String>(16)?)
+                        .unwrap_or_else(|_| serde_json::json!({})),
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                },
+            ))
+        })?;
+        // 单条损坏的价格行不能使整批合法规则失效，语句执行错误仍向上传递。
+        use metria_storage::rusqlite::Error;
+        let mut rules = BTreeMap::new();
+        for row in rows {
+            match row {
+                Ok((id, rule)) => {
+                    rules.insert(id, rule);
+                }
+                Err(
+                    Error::InvalidColumnType(..)
+                    | Error::IntegralValueOutOfRange(..)
+                    | Error::FromSqlConversionFailure(..)
+                    | Error::Utf8Error(..),
+                ) => {
+                    tracing::warn!("忽略无法解析的价格规则");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(rules)
     }
 
     /// 使用给定规则集对历史 usage 重新计价（每个用量行保留最新一条 pricing_matches）。

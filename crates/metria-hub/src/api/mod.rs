@@ -1174,10 +1174,34 @@ async fn collector_config(State(_st): State<AppState>) -> Response {
     .into_response()
 }
 
-/// 批处理：解压 → 校验 → 幂等落库 → rollup → 部分成功响应。
-/// 批次处理核心：校验后逐事件入库 + rollup + SSE，返回部分成功响应。
-/// push handler 与 pull 调度共用；调用方需已完成解压/深度校验与身份归属。
+/// Push 和 Pull 共用。只有事务提交后才能确认成功或发送 SSE。
 pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> UploadResponse {
+    persist_batch(st, batch, bytes).unwrap_or_else(|error| {
+        tracing::warn!(%error, "采集批次事务未提交，等待重试");
+        UploadResponse {
+            batch_id: batch.batch_id.clone(),
+            ok: false,
+            accepted: Vec::new(),
+            duplicate: Vec::new(),
+            failed: batch
+                .events
+                .iter()
+                .map(|ev| metria_protocol::FailedEvent {
+                    event_id: ev.event_id.clone(),
+                    reason: "批次事务未提交，请重试".into(),
+                    retryable: true,
+                })
+                .collect(),
+            message: None,
+        }
+    })
+}
+
+fn persist_batch(
+    st: &AppState,
+    batch: &UploadBatch,
+    bytes: i64,
+) -> Result<UploadResponse, metria_storage::StorageError> {
     let mut accepted = Vec::new();
     let mut duplicate = Vec::new();
     let mut failed = Vec::new();
@@ -1193,11 +1217,10 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
     let mut perf_hours_to_invalidate: HashSet<DateTime<Utc>> = HashSet::new();
     // usage 的 model_call_id 对应的调用可能跨小时；批次结束后单次查询补齐。
     let mut usage_call_ids: HashSet<String> = HashSet::new();
-    // 每个批次只构造一次引擎，使新 usage 在落库和 rollup 前立即得到费用。
-    let pricing_engine = crate::catalog::pricing_engine(&st.db);
-    let session_map = st.db.session_key_map(&serde_json::json!({
-        "sessions": batch.events.iter().filter(|e| e.kind == "session").map(|e| e.payload.clone()).collect::<Vec<_>>()
+    let mut session_map = st.db.session_key_map(&serde_json::json!({
+        "sessions": batch.events.iter().filter(|e| e.kind == "session").map(|e| &e.payload).collect::<Vec<_>>()
     }));
+    let mut notifications = Vec::new();
     // 事件里的 source_id 是 pseudo_id(path_hash)，与 sources.id（原始 path_hash）不同；
     // 用同批次的 source 事件建立映射，供回写 sources.last_event_at（数据新鲜度）。
     let source_map: HashMap<String, String> = batch
@@ -1212,6 +1235,20 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
         .collect();
     let mut source_event_times: HashMap<String, DateTime<Utc>> = HashMap::new();
 
+    // 先取得写资格，busy_timeout 到期后返回可重试回执。明细、费用、会话
+    // 和 rollup 共用原子边界，避免明细已提交而重传被去重、无法修复聚合。
+    let mut writer = st.db.conn();
+    let mut tx = writer
+        .transaction_with_behavior(metria_storage::rusqlite::TransactionBehavior::Immediate)?;
+    let models = batch
+        .events
+        .iter()
+        .filter(|ev| ev.kind == "usage" && crate::catalog::needs_pricing(&ev.payload))
+        .map(|ev| crate::catalog::usage_model(&ev.payload).unwrap_or_default());
+    let mut pricing_engine = metria_pricing::PricingEngine::new();
+    for rule in HubDb::rules_for_models(&tx, models)? {
+        pricing_engine.add_rule(rule);
+    }
     for ev in &batch.events {
         if matches!(ev.kind.as_str(), "traffic" | "traffic_sample") {
             // 旧 Agent 的积压流量事件按兼容性重复处理，不写入事件去重表、
@@ -1231,6 +1268,14 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
                 tracing::warn!(%error, event_id = %ev.event_id, "usage 即时计价失败，保留未定价状态");
             }
         }
+        let mut resolve = |id: &str| {
+            if let Some(key) = session_map.get(id) {
+                return Some(key.clone());
+            }
+            let key = HubDb::resolve_session_key_by_id_with(&tx, id)?;
+            session_map.insert(id.to_string(), key.clone());
+            Some(key)
+        };
         // 子 Agent 会话：把父会话原始 id 尽量解析为主会话规范键（批次映射 → 库内查找）
         if ev.kind == "session" {
             if let Some(parent) = payload
@@ -1239,11 +1284,7 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
             {
-                let resolved = session_map
-                    .get(&parent)
-                    .cloned()
-                    .or_else(|| st.db.resolve_session_key_by_id(&parent))
-                    .unwrap_or(parent);
+                let resolved = resolve(&parent).unwrap_or(parent);
                 payload["parent_session_id"] = serde_json::json!(resolved);
             }
         }
@@ -1260,10 +1301,7 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
         let resolved: Option<String> = if !src_sid.is_empty() {
             Some(HubDb::session_key(node, src_sid))
         } else if let Some(ulid) = sid_ulid {
-            session_map
-                .get(ulid)
-                .cloned()
-                .or_else(|| st.db.resolve_session_key_by_id(ulid))
+            resolve(ulid)
         } else {
             None
         };
@@ -1276,9 +1314,11 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
         }
         let v = &payload;
 
+        // 单条坏事件只撤销自己的写入，保留同批其他合法事件。
+        let event = tx.savepoint()?;
         let result: Result<bool, metria_storage::StorageError> = match ev.kind.as_str() {
-            "session" => st.db.upsert_session(v),
-            "source" => st.db.upsert_source(v),
+            "session" => HubDb::upsert_session_with(&event, v),
+            "source" => HubDb::upsert_source_with(&event, v),
             "source_sync" => {
                 let ids: Vec<String> = v
                     .get("source_ids")
@@ -1294,21 +1334,22 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
                     .get("collector_id")
                     .and_then(|value| value.as_str())
                     .unwrap_or(&batch.collector_id);
-                st.db
-                    .sync_collector_sources(collector, &ids, Utc::now())
+                HubDb::sync_collector_sources_with(&event, collector, &ids, Utc::now())
                     .map(|_| true)
             }
-            "message" => st
-                .db
-                .insert_message(v, resolved.as_deref().unwrap_or_default()),
-            "call" => st
-                .db
-                .insert_call_deferred(v, resolved.as_deref().unwrap_or_default()),
-            "usage" => st
-                .db
-                .insert_usage_deferred(v, resolved.as_deref().unwrap_or_default()),
-            "tool" => st.db.insert_tool(v),
-            "subagent" => st.db.insert_subagent(v),
+            "message" => {
+                HubDb::insert_message_with(&event, v, resolved.as_deref().unwrap_or_default())
+            }
+            "call" => {
+                st.db
+                    .insert_call_with(&event, v, resolved.as_deref().unwrap_or_default(), false)
+            }
+            "usage" => {
+                st.db
+                    .insert_usage_with(&event, v, resolved.as_deref().unwrap_or_default(), false)
+            }
+            "tool" => HubDb::insert_tool_with(&event, v),
+            "subagent" => HubDb::insert_subagent_with(&event, v),
             other => Err(metria_storage::StorageError::Query(format!(
                 "未知事件类型 {other}"
             ))),
@@ -1316,6 +1357,7 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
 
         match result {
             Ok(is_new) => {
+                event.commit()?;
                 // 即使调用/用量是重传的重复事件，也纳入聚合刷新：
                 // 上次明细已提交但聚合刷新失败时，本次重试可以修复会话摘要。
                 let refresh_key = match ev.kind.as_str() {
@@ -1354,7 +1396,7 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
                     // 子 Agent 会话不计入会话汇总（session_count 等），其 call/usage 照常计入
                     let is_subagent_session = ev.kind == "session"
                         && v.get("parent_session_id").is_some_and(|x| !x.is_null());
-                    publish_ingest(st, &ev.kind);
+                    notifications.push(ev.kind.as_str());
                     // 仅在事件首次落库时推进来源新鲜度，避免重传回写
                     if let Some(raw_id) = v
                         .get("source_id")
@@ -1376,6 +1418,7 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
                 }
             }
             Err(e) => {
+                event.finish()?;
                 failed.push(metria_protocol::FailedEvent {
                     event_id: ev.event_id.clone(),
                     reason: e.to_string(),
@@ -1385,80 +1428,69 @@ pub(crate) fn process_batch(st: &AppState, batch: &UploadBatch, bytes: i64) -> U
         }
     }
 
-    if !sessions_to_refresh.is_empty() {
-        if let Err(e) = st.db.refresh_sessions(&sessions_to_refresh) {
-            tracing::warn!(%e, "批量刷新会话聚合失败");
-        }
+    for key in &sessions_to_refresh {
+        st.db.refresh_session_agg(&tx, key)?;
     }
-
-    if !rollup_batch.is_empty() {
-        let refs: Vec<(&str, &serde_json::Value)> = rollup_batch
-            .iter()
-            .map(|(kind, payload)| (kind.as_str(), payload))
-            .collect();
-        if let Err(e) = st.db.rollup_events(&refs) {
-            tracing::warn!(%e, "批量写入 rollup 失败");
-        }
-    }
+    let refs: Vec<_> = rollup_batch
+        .iter()
+        .map(|(kind, payload)| (kind.as_str(), payload))
+        .collect();
+    HubDb::rollup_events_with(&tx, &refs)?;
 
     if !usage_call_ids.is_empty() {
-        let ids: Vec<String> = usage_call_ids.into_iter().collect();
-        let placeholders = vec!["?"; ids.len()].join(",");
+        let placeholders = vec!["?"; usage_call_ids.len()].join(",");
         let sql = format!("SELECT started_at FROM model_calls WHERE id IN ({placeholders})");
-        let c = st.db.read_conn();
-        match c.prepare(&sql) {
-            Ok(mut stmt) => {
-                match stmt.query_map(params_from_iter(ids), |r| r.get::<_, String>(0)) {
-                    Ok(rows) => {
-                        for started_at in rows.flatten() {
-                            if let Ok(ts) = DateTime::parse_from_rfc3339(&started_at) {
-                                let hour = crate::perfrollup::floor_hour(ts.with_timezone(&Utc));
-                                if hour < perf_invalidate_cutoff {
-                                    perf_hours_to_invalidate.insert(hour);
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => tracing::warn!(%e, "查询 usage 关联调用小时失败"),
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(usage_call_ids), |r| r.get::<_, String>(0))?;
+        for started_at in rows {
+            if let Ok(ts) = DateTime::parse_from_rfc3339(&started_at?) {
+                let hour = crate::perfrollup::floor_hour(ts.with_timezone(&Utc));
+                if hour < perf_invalidate_cutoff {
+                    perf_hours_to_invalidate.insert(hour);
                 }
             }
-            Err(e) => tracing::warn!(%e, "准备 usage 关联调用小时查询失败"),
-        };
-    }
-
-    if !perf_hours_to_invalidate.is_empty() {
-        let hours: Vec<DateTime<Utc>> = perf_hours_to_invalidate.into_iter().collect();
-        if let Err(e) = crate::perfrollup::invalidate_hours(&st.db, &hours) {
-            tracing::warn!(%e, "失效性能预聚合小时失败");
         }
     }
-
+    // 持写连接时只能尝试获取重建锁，不能反向等待。
+    let guard = if perf_hours_to_invalidate.is_empty() {
+        None
+    } else {
+        let guard = st.db.try_rebuild_guard();
+        let hours: Vec<_> = perf_hours_to_invalidate.into_iter().collect();
+        crate::perfrollup::invalidate_hours_with(&tx, &hours, guard.is_some())?;
+        guard
+    };
     if !source_event_times.is_empty() {
         let items: Vec<(String, String)> = source_event_times
             .into_iter()
             .map(|(id, ts)| (id, ts.to_rfc3339()))
             .collect();
-        if let Err(e) = st.db.touch_source_events(&items) {
-            tracing::warn!(%e, "回写来源 last_event_at 失败");
-        }
+        HubDb::touch_source_events_with(&tx, &items)?;
     }
 
-    let _ = st.db.record_batch(
+    HubDb::record_batch_with(
+        &tx,
         &batch.batch_id,
         &batch.node_id,
         &batch.collector_id,
         batch.events.len() as i64,
         bytes,
-    );
+    )?;
+    tx.commit()?;
+    drop(guard);
+    drop(writer);
+    for kind in notifications {
+        publish_ingest(st, kind);
+    }
 
-    UploadResponse {
+    Ok(UploadResponse {
         batch_id: batch.batch_id.clone(),
         ok: failed.is_empty(),
         accepted,
         duplicate,
         failed,
         message: None,
-    }
+    })
 }
 
 /// 批次内去重键：与各表既有幂等键一致，只按身份去重，不按内容去重。
@@ -1893,6 +1925,143 @@ mod ingest_batch_tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn writer_timeout_retries_once_without_double_counting() {
+        let st = test_state("writer-timeout");
+        st.db
+            .conn()
+            .busy_timeout(std::time::Duration::from_millis(15))
+            .unwrap();
+        let other = HubDb::open(&st.cfg).unwrap();
+        let lock = other.conn();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let input = batch(vec![
+            session_event("lock"),
+            call_event("lock", "call", "evt"),
+            usage_event("lock", "call", "usage", "usage-evt"),
+        ]);
+        let mut events = st.sse.tx.subscribe();
+        let blocked = process_batch(&st, &input, 0);
+        assert!(!blocked.ok && blocked.accepted.is_empty() && blocked.duplicate.is_empty());
+        assert_eq!(blocked.failed.len(), 3);
+        assert!(blocked.failed.iter().all(|failure| failure.retryable));
+        assert!(events.try_recv().is_err());
+        assert_eq!(count(&st, "model_calls"), 0);
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(process_batch(&st, &input, 0).accepted.len(), 3);
+        assert!(events.try_recv().is_ok());
+        assert_eq!(process_batch(&st, &input, 0).duplicate.len(), 3);
+        assert_eq!(rollup_totals(&st), (1, 1, 1000, 500));
+        assert_eq!(count(&st, "usage_events"), 1);
+        assert_eq!(count(&st, "upload_batches"), 1);
+    }
+
+    #[test]
+    fn failed_summary_rolls_back_details_and_publication() {
+        let st = test_state("rollback-summary");
+        st.db
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER stop_summary BEFORE UPDATE OF model_call_count ON sessions
+             BEGIN SELECT RAISE(ABORT, 'summary unavailable'); END;",
+            )
+            .unwrap();
+        let mut events = st.sse.tx.subscribe();
+        let input = batch(vec![session_event("s"), call_event("s", "c", "e")]);
+        let reply = process_batch(&st, &input, 0);
+        assert_eq!(reply.failed.len(), 2);
+        assert!(reply.failed.iter().all(|f| f.retryable));
+        assert!(events.try_recv().is_err());
+        for table in [
+            "sessions",
+            "model_calls",
+            "hourly_rollups",
+            "upload_batches",
+        ] {
+            assert_eq!(count(&st, table), 0);
+        }
+        st.db
+            .conn()
+            .execute_batch("DROP TRIGGER stop_summary")
+            .unwrap();
+        assert_eq!(process_batch(&st, &input, 0).accepted.len(), 2);
+        assert_eq!(rollup_totals(&st).1, 1);
+    }
+
+    #[test]
+    fn malformed_event_rolls_back_its_own_changes_only() {
+        let st = test_state("partial-rollback");
+        st.db
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER reject_bad AFTER INSERT ON model_calls WHEN NEW.id = 'bad'
+             BEGIN SELECT RAISE(FAIL, 'invalid record'); END;",
+            )
+            .unwrap();
+        let input = batch(vec![
+            session_event("s"),
+            call_event("s", "bad", "invalid"),
+            call_event("s", "good", "valid"),
+        ]);
+        let reply = process_batch(&st, &input, 0);
+        assert_eq!(reply.failed.len(), 1);
+        assert_eq!(reply.failed[0].event_id, "invalid");
+        assert!(!reply.failed[0].retryable);
+        assert_eq!(reply.accepted.len(), 2);
+        assert_eq!(count(&st, "model_calls"), 1);
+        assert_eq!(rollup_totals(&st).1, 1);
+    }
+
+    #[test]
+    fn pricing_resolves_only_related_rules_in_one_snapshot() {
+        let st = test_state("scoped-pricing");
+        for rule in [
+            json!({"model_pattern":"alias", "price_equivalent_to":"vendor/TARGET"}),
+            json!({"model_pattern":"target", "input_price":7}),
+            json!({"model_pattern":"target", "input_price":9}),
+            json!({"model_pattern":"al?as", "input_price":10}),
+            json!({"model_pattern":"unrelated", "input_price":11}),
+            json!({"model_pattern":"alias", "input_price":13}),
+        ] {
+            st.db.insert_pricing_rule(&rule).unwrap();
+        }
+        st.db
+            .conn()
+            .execute(
+                "UPDATE pricing_rules SET input_price='bad' WHERE input_price=13",
+                [],
+            )
+            .unwrap();
+        assert_eq!(st.db.load_all_rules().len(), 5);
+        st.db.init_read_pool().unwrap();
+        let c = st.db.read_conn();
+        assert!(HubDb::rules_for_models(&c, []).unwrap().is_empty());
+        let snapshot = c.unchecked_transaction().unwrap();
+        let models = ["company/ALIAS"];
+        let rules = HubDb::rules_for_models(&snapshot, models).unwrap();
+        assert_eq!(
+            rules.iter().map(|r| r.input_price).collect::<Vec<_>>(),
+            [None, Some(7), Some(9), Some(10)]
+        );
+        st.db
+            .conn()
+            .execute(
+                "UPDATE pricing_rules SET input_price=21 WHERE input_price=7",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            HubDb::rules_for_models(&snapshot, models).unwrap()[1].input_price,
+            Some(7)
+        );
+        snapshot.commit().unwrap();
+        assert_eq!(
+            HubDb::rules_for_models(&c, models).unwrap()[1].input_price,
+            Some(21)
+        );
+        assert!(c.is_autocommit());
     }
 
     #[test]

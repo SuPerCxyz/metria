@@ -89,6 +89,53 @@ fn reader_is_not_blocked_by_writer_transaction() {
 }
 
 #[test]
+fn reader_uses_any_idle_slot_even_after_pool_fills() {
+    for initially_full in [false, true] {
+        let db = test_db(if initially_full { "full" } else { "idle" });
+        db.init_read_pool().unwrap();
+        let mut held: Vec<_> = (0..db.read_pool_size()).map(|_| db.read_conn()).collect();
+        // 下一次分配从 0 开始。只释放末尾的连接，确保没有被第一个锁挡住。
+        if !initially_full {
+            held.pop();
+        }
+        let (tx, rx) = mpsc::channel();
+        let other = db.clone();
+        let reader = std::thread::spawn(move || {
+            let guard = other.read_conn();
+            tx.send(matches!(guard, metria_hub::db::ReadConn::Pooled(_)))
+                .unwrap();
+        });
+        if initially_full {
+            assert!(rx.recv_timeout(Duration::from_millis(40)).is_err());
+            held.pop();
+        }
+        let got = rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        reader.join().unwrap();
+        assert_eq!(got, Ok(true));
+    }
+}
+
+#[test]
+fn poisoned_reader_does_not_hide_an_idle_reader() {
+    let db = test_db("poison");
+    db.init_read_pool().unwrap();
+    let other = db.clone();
+    assert!(std::thread::spawn(move || {
+        let _guard = other.read_conn();
+        panic!("poison one reader");
+    })
+    .join()
+    .is_err());
+    for _ in 0..db.read_pool_size() {
+        assert!(matches!(
+            db.read_conn(),
+            metria_hub::db::ReadConn::Pooled(_)
+        ));
+    }
+}
+
+#[test]
 fn ten_concurrent_queries_use_the_read_pool() {
     let db = test_db("concurrent");
     db.init_read_pool().unwrap();

@@ -21,11 +21,35 @@ use crate::config::HubConfig;
 pub mod pricing;
 pub mod traffic;
 
-/// 只读连接池：固定数量连接，轮询取用。
+/// 只读连接池：轮转起点，跳过忙连接。
 #[derive(Debug)]
 struct ReadPool {
     conns: Vec<Mutex<Connection>>,
     next: AtomicUsize,
+}
+
+impl ReadPool {
+    fn acquire(&self) -> Option<ReadConn<'_>> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.conns.len();
+        // 保留 ReadConn 的 MutexGuard 接口。仅全部繁忙时退避，再检查整个池，
+        // 避免排在长查询后面，也避免热循环占用一个核心。
+        let mut delay = Duration::from_micros(100);
+        loop {
+            let mut busy = false;
+            for slot in self.conns[start..].iter().chain(&self.conns[..start]) {
+                match slot.try_lock() {
+                    Ok(c) => return Some(ReadConn::Pooled(c)),
+                    Err(std::sync::TryLockError::WouldBlock) => busy = true,
+                    Err(std::sync::TryLockError::Poisoned(_)) => continue,
+                }
+            }
+            if !busy {
+                return None;
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(2));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -239,13 +263,10 @@ impl HubDb {
         Ok(())
     }
 
-    /// 只读查询连接；未初始化读池或连接被 poison 时回退写连接，保证旧测试可用。
+    /// 只读查询连接；未初始化读池或所有读连接均被 poison 时回退写连接，保证旧测试可用。
     pub fn read_conn(&self) -> ReadConn<'_> {
         let started = READ_CONNECTION_TIMING.get().map(|_| Instant::now());
-        let connection = self.read_pool.get().and_then(|pool| {
-            let idx = pool.next.fetch_add(1, Ordering::Relaxed) % pool.conns.len();
-            pool.conns[idx].lock().ok().map(ReadConn::Pooled)
-        });
+        let connection = self.read_pool.get().and_then(ReadPool::acquire);
         let connection = connection.unwrap_or_else(|| ReadConn::Writer(self.conn()));
         if let Some(started) = started {
             if let Some(mut timing) = READ_CONNECTION_TIMING.get() {
@@ -914,7 +935,13 @@ impl HubDb {
         if items.is_empty() {
             return Ok(());
         }
-        let c = self.conn();
+        Self::touch_source_events_with(&self.conn(), items)
+    }
+
+    pub(crate) fn touch_source_events_with(
+        c: &Connection,
+        items: &[(String, String)],
+    ) -> Result<(), StorageError> {
         let mut stmt = c
             .prepare(
                 "UPDATE sources SET last_event_at =
@@ -938,10 +965,18 @@ impl HubDb {
         source_ids: &[String],
         now: DateTime<Utc>,
     ) -> Result<(), StorageError> {
+        Self::sync_collector_sources_with(&self.conn(), collector_id, source_ids, now)
+    }
+
+    pub(crate) fn sync_collector_sources_with(
+        c: &Connection,
+        collector_id: &str,
+        source_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
         if collector_id.is_empty() {
             return Ok(());
         }
-        let c = self.conn();
         let ts = now.to_rfc3339();
         c.execute(
             "UPDATE sources SET status = 'missing', updated_at = ?1 WHERE collector_id = ?2",
@@ -1343,7 +1378,17 @@ impl HubDb {
         count: i64,
         bytes: i64,
     ) -> Result<(), StorageError> {
-        let c = self.conn();
+        Self::record_batch_with(&self.conn(), batch_id, node_id, collector_id, count, bytes)
+    }
+
+    pub(crate) fn record_batch_with(
+        c: &Connection,
+        batch_id: &str,
+        node_id: &str,
+        collector_id: &str,
+        count: i64,
+        bytes: i64,
+    ) -> Result<(), StorageError> {
         c.execute(
             "INSERT OR IGNORE INTO upload_batches (batch_id, node_id, collector_id, received_at, status, event_count, bytes) VALUES (?1,?2,?3,?4,'accepted',?5,?6)",
             params![batch_id, node_id, collector_id, Utc::now().to_rfc3339(), count, bytes],
@@ -1366,7 +1411,10 @@ impl HubDb {
     }
 
     pub fn upsert_source(&self, v: &Value) -> Result<bool, StorageError> {
-        let c = self.conn();
+        Self::upsert_source_with(&self.conn(), v)
+    }
+
+    pub(crate) fn upsert_source_with(c: &Connection, v: &Value) -> Result<bool, StorageError> {
         let now = Utc::now().to_rfc3339();
         let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let capabilities = v
@@ -1435,7 +1483,10 @@ impl HubDb {
     }
 
     pub fn upsert_session(&self, v: &Value) -> Result<bool, StorageError> {
-        let c = self.conn();
+        Self::upsert_session_with(&self.conn(), v)
+    }
+
+    pub(crate) fn upsert_session_with(c: &Connection, v: &Value) -> Result<bool, StorageError> {
         let now = Utc::now().to_rfc3339();
         let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let gn = |k: &str| v.get(k).and_then(|x| x.as_i64());
@@ -1519,7 +1570,14 @@ impl HubDb {
     }
 
     pub fn insert_message(&self, v: &Value, session_key: &str) -> Result<bool, StorageError> {
-        let c = self.conn();
+        Self::insert_message_with(&self.conn(), v, session_key)
+    }
+
+    pub(crate) fn insert_message_with(
+        c: &Connection,
+        v: &Value,
+        session_key: &str,
+    ) -> Result<bool, StorageError> {
         let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let gn = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
         let now = Utc::now().to_rfc3339();
@@ -1561,7 +1619,7 @@ impl HubDb {
         self.insert_call_with(&c, v, session_key, false)
     }
 
-    fn insert_call_with(
+    pub(crate) fn insert_call_with(
         &self,
         c: &Connection,
         v: &Value,
@@ -1742,7 +1800,11 @@ impl HubDb {
     /// call 事件与 session 事件可能不在同一批次到达，session 表的聚合字段必须在
     /// 新 call 入库时实时重算，避免会话列表显示空值。
     /// 复用调用方已持有的连接（避免重入 Mutex 死锁）。
-    fn refresh_session_agg(&self, c: &Connection, session_key: &str) -> Result<(), StorageError> {
+    pub(crate) fn refresh_session_agg(
+        &self,
+        c: &Connection,
+        session_key: &str,
+    ) -> Result<(), StorageError> {
         if session_key.is_empty() {
             return Ok(());
         }
@@ -1835,8 +1897,9 @@ impl HubDb {
         if session_keys.is_empty() {
             return Ok(());
         }
-        let c = self.conn();
-        let tx = c.unchecked_transaction().map_err(StorageError::from)?;
+        let mut c = self.conn();
+        let tx =
+            c.transaction_with_behavior(metria_storage::rusqlite::TransactionBehavior::Immediate)?;
         for session_key in session_keys {
             self.refresh_session_agg(&tx, session_key)?;
         }
@@ -1866,7 +1929,7 @@ impl HubDb {
         self.insert_usage_with(&c, v, session_key, false)
     }
 
-    fn insert_usage_with(
+    pub(crate) fn insert_usage_with(
         &self,
         c: &Connection,
         v: &Value,
@@ -1958,11 +2021,13 @@ impl HubDb {
         }
         c.execute(
             "UPDATE model_calls SET
-                usage_event_id = COALESCE(usage_event_id, (SELECT event_id FROM usage_events WHERE model_call_id = ?1 ORDER BY timestamp, event_id LIMIT 1)),
-                reported_cost_micro_usd = COALESCE((SELECT reported_cost_micro_usd FROM usage_events WHERE model_call_id = ?1 ORDER BY timestamp, event_id LIMIT 1), reported_cost_micro_usd),
-                calculated_cost_micro_usd = COALESCE((SELECT calculated_cost_micro_usd FROM usage_events WHERE model_call_id = ?1 ORDER BY timestamp, event_id LIMIT 1), calculated_cost_micro_usd),
-                estimated_cost_micro_usd = COALESCE((SELECT estimated_cost_micro_usd FROM usage_events WHERE model_call_id = ?1 ORDER BY timestamp, event_id LIMIT 1), estimated_cost_micro_usd)
-             WHERE id = ?1",
+                usage_event_id = COALESCE(model_calls.usage_event_id, u.event_id),
+                reported_cost_micro_usd = COALESCE(u.reported_cost_micro_usd, model_calls.reported_cost_micro_usd),
+                calculated_cost_micro_usd = COALESCE(u.calculated_cost_micro_usd, model_calls.calculated_cost_micro_usd),
+                estimated_cost_micro_usd = COALESCE(u.estimated_cost_micro_usd, model_calls.estimated_cost_micro_usd)
+             FROM (SELECT event_id, reported_cost_micro_usd, calculated_cost_micro_usd, estimated_cost_micro_usd
+                   FROM usage_events WHERE model_call_id = ?1 ORDER BY timestamp, event_id LIMIT 1) u
+             WHERE model_calls.id = ?1",
             [model_call_id],
         )
         .map_err(StorageError::from)?;
@@ -2026,7 +2091,10 @@ impl HubDb {
     }
 
     pub fn insert_tool(&self, v: &Value) -> Result<bool, StorageError> {
-        let c = self.conn();
+        Self::insert_tool_with(&self.conn(), v)
+    }
+
+    pub(crate) fn insert_tool_with(c: &Connection, v: &Value) -> Result<bool, StorageError> {
         let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let gn = |k: &str| v.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
         let gf = |k: &str| v.get(k).and_then(|x| x.as_f64());
@@ -2058,7 +2126,10 @@ impl HubDb {
     }
 
     pub fn insert_subagent(&self, v: &Value) -> Result<bool, StorageError> {
-        let c = self.conn();
+        Self::insert_subagent_with(&self.conn(), v)
+    }
+
+    pub(crate) fn insert_subagent_with(c: &Connection, v: &Value) -> Result<bool, StorageError> {
         let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
         let n = c
             .execute(
@@ -2078,7 +2149,13 @@ impl HubDb {
 
     /// 根据 ULID 会话 id 查找规范键（批次内映射兜底）。
     pub fn resolve_session_key_by_id(&self, session_id: &str) -> Option<String> {
-        let c = self.conn();
+        Self::resolve_session_key_by_id_with(&self.conn(), session_id)
+    }
+
+    pub(crate) fn resolve_session_key_by_id_with(
+        c: &Connection,
+        session_id: &str,
+    ) -> Option<String> {
         c.query_row(
             "SELECT id FROM sessions WHERE source_session_id = ?1 OR id = ?1",
             [session_id],

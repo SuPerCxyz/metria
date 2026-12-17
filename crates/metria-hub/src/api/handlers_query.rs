@@ -180,13 +180,18 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         let mut phase = Instant::now();
         // 时长相关统计统一来自同一份聚合：完整小时读小时级预聚合、带维度筛选或预聚合
         // 缺桶时回退明细。必须在取得连接锁之前计算——内部会自行取锁，Mutex 不可重入。
+        let mut detail_duration = None;
         let perf_agg: Option<crate::perfrollup::PerfHour> =
             match crate::perfrollup::fast_aggregate(&st.db, from, to, &call_filter) {
                 Ok(Some(agg)) => Some(agg),
-                Ok(None) => crate::perfrollup::scan_call_performance(
+                Ok(None) => crate::perfrollup::scan_overview_calls(
                     &st.db, from, to, &call_filter, &call_fargs,
                 )
-                .ok(),
+                .ok()
+                .map(|(agg, clipped)| {
+                    detail_duration = Some(clipped);
+                    agg
+                }),
                 Err(e) => {
                     stages.record("performance_aggregate", phase);
                     tracing::warn!(%e, "overview 性能预聚合不可用");
@@ -443,6 +448,8 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                 .as_ref()
                 .filter(|agg| agg.duration.count > 0)
                 .map(|agg| (agg.duration.sum, agg.duration.count as i64))
+        } else if let Some((sum, count)) = detail_duration {
+            (count > 0).then_some((sum, count))
         } else {
             match clipped_duration_stats(&c, from, to, &call_filter, &call_fargs) {
                 Ok(v) => v,
@@ -512,8 +519,18 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
         let cache_savings: i64 = {
             let mut total = 0i64;
             let model_cache: Vec<(String, i64)> = {
+                // 窄窗口顺序读时间索引；长范围纯模型分组保留 029 的模型前导索引。
+                // 节点、客户端条件在 030 覆盖索引中判断，不逐条回表。
+                let cache_index = if p.node_id.is_some() || p.client_id.is_some()
+                    || p.exclude_client_ids.is_some()
+                    || (p.model.is_none() && to - from <= Duration::days(1)) {
+                    "INDEXED BY idx_calls_cache_window"
+                } else {
+                    ""
+                };
                 let mut stmt = q!(c.prepare(&format!(
-                    "SELECT model_normalized, COALESCE(SUM(cache_read_tokens),0) FROM model_calls WHERE {range_clause} AND cache_read_tokens IS NOT NULL AND cache_read_tokens > 0 {call_filter} GROUP BY model_normalized"
+                    "SELECT model_normalized, SUM(cache_read_tokens) FROM model_calls {cache_index}
+                     WHERE {range_clause} AND cache_read_tokens > 0 {call_filter} GROUP BY model_normalized"
                 )));
                 let rows = q!(stmt.query_map(
                     params_from_iter(range_args(&from, &to, call_fargs.clone())),
@@ -525,7 +542,7 @@ pub(crate) async fn overview(State(st): State<AppState>, Query(p): Query<RangePa
                 rows.filter_map(|r| r.ok()).collect()
             };
             phase = stages.record("cache_read_tokens", phase);
-            let rules = HubDb::load_all_rules_from(&c);
+            let rules = q!(HubDb::rules_for_models(&c, model_cache.iter().map(|(name, _)| name.as_str())));
             drop(c);
             phase = stages.record("pricing_rules", phase);
             let mut engine = metria_pricing::PricingEngine::new();
@@ -1061,7 +1078,7 @@ pub(crate) fn query_usage_timeseries(
         }
         Some("project") => {
             if use_raw {
-                ("u.project_id", "u.project_id")
+                ("tm.project_id", "tm.project_id")
             } else {
                 ("project_id", "project_id")
             }
@@ -1089,7 +1106,12 @@ pub(crate) fn query_usage_timeseries(
 
     let c = db.read_conn();
     let points: Vec<serde_json::Value> = if use_raw {
-        // 原始事件细粒度分桶；不读取历史估算流量表。
+        // 只有按调用所属项目筛选时才需要关联 model_calls。
+        let project_join = if p.project_id.is_some() || p.dim.as_deref() == Some("project") {
+            "LEFT JOIN model_calls tm ON tm.id = u.model_call_id"
+        } else {
+            ""
+        };
         let mut stmt = c.prepare(&format!(
             "SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00',
                         datetime((CAST(strftime('%s', u.timestamp) AS INTEGER) / {bucket_secs}) * {bucket_secs}, 'unixepoch')) AS b{dim_sql},
@@ -1099,7 +1121,7 @@ pub(crate) fn query_usage_timeseries(
                 COALESCE(SUM(COALESCE(u.reported_cost_micro_usd,0)+COALESCE(u.calculated_cost_micro_usd,0)+COALESCE(u.estimated_cost_micro_usd,0)),0),
                 COUNT(*)
              FROM usage_events u
-             LEFT JOIN model_calls tm ON tm.id = u.model_call_id
+             {project_join}
              WHERE u.timestamp >= ?1 AND u.timestamp < ?2 {prefixed_filter}
              GROUP BY {group_sql} ORDER BY b"
         ))
@@ -4579,18 +4601,16 @@ fn overview_activity(
             session_duration_ms: None,
         };
     }
-    // 没有会话筛选时 JOIN 是多余的：messages/tool_events 按时间列即可命中索引
-    // （实测带 JOIN 的三次计数合计 47ms，去掉后只剩索引扫描）。
-    let has_session_scope = !session_filter.trim().is_empty();
-    let messages_join = if has_session_scope {
-        "\n                 JOIN sessions s ON s.id = m.session_id"
+    // 无筛选时使用简短的时间索引和仅包含用户消息的部分索引。
+    // 有筛选时先定位时间窗口，再按会话主键匹配，避免按会话遍历历史正文。
+    let scoped = !session_filter.is_empty();
+    let tools_source = if !scoped {
+        "tool_events t"
+    } else if p.node_id.is_some() {
+        // 节点可通过 sessions.node_id 定位，026 已覆盖每个会话的时间范围。
+        "sessions s CROSS JOIN tool_events t INDEXED BY idx_tools_session_time_id ON t.session_id = s.id"
     } else {
-        ""
-    };
-    let tools_join = if has_session_scope {
-        "\n                 JOIN sessions s ON s.id = t.session_id"
-    } else {
-        ""
+        "tool_events t INDEXED BY idx_tools_window CROSS JOIN sessions s ON s.id = t.session_id"
     };
     // 互斥窗口避免活跃会话和时长分别回表读取整个历史范围。仅当 last_activity_at
     // 缺失时才可使用 ended_at 优先的 028 表达式，两种 COALESCE 顺序在该分支等价。
@@ -4625,33 +4645,44 @@ fn overview_activity(
         )
         .unwrap_or((0, 0, 0, None));
     record("activity_sessions");
-    let messages_raw = c
-        .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM messages m{messages_join}
+    let (messages_raw, user_messages_raw) = if scoped {
+        // 有筛选时同一次覆盖索引扫描就能得到两项计数，避免逐条再匹配一次会话。
+        let counts = c
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE m.role = 'user')
+                 FROM messages m INDEXED BY idx_messages_window
+                 CROSS JOIN sessions s ON s.id = m.session_id
                  WHERE m.created_at >= ?1 AND m.created_at < ?2 {session_filter}"
-            ),
-            params_from_iter(range_args(&from, &to, session_fargs.clone())),
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0);
-    record("activity_messages");
-    let user_messages_raw = c
-        .query_row(
-            &format!(
-                "SELECT COUNT(*) FROM messages m{messages_join}
-                 WHERE m.created_at >= ?1 AND m.created_at < ?2
-                   AND m.role = 'user' {session_filter}"
-            ),
-            params_from_iter(range_args(&from, &to, session_fargs.clone())),
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0);
-    record("activity_user_messages");
+                ),
+                params_from_iter(range_args(&from, &to, session_fargs.clone())),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_default();
+        record("activity_messages_and_user_messages");
+        counts
+    } else {
+        let bounds = [from.to_rfc3339(), to.to_rfc3339()];
+        let messages = c
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE created_at >= ?1 AND created_at < ?2",
+                params_from_iter(&bounds),
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        record("activity_messages");
+        let users = c.query_row(
+            "SELECT COUNT(*) FROM messages WHERE created_at >= ?1 AND created_at < ?2 AND role = 'user'",
+            params_from_iter(&bounds),
+            |r| r.get(0),
+        ).unwrap_or_default();
+        record("activity_user_messages");
+        (messages, users)
+    };
     let tools_raw = c
         .query_row(
             &format!(
-                "SELECT COUNT(*) FROM tool_events t{tools_join}
+                "SELECT COUNT(*) FROM {tools_source}
                  WHERE t.started_at >= ?1 AND t.started_at < ?2 {session_filter}"
             ),
             params_from_iter(range_args(&from, &to, session_fargs)),
@@ -4688,13 +4719,17 @@ fn add_json_number(body: &mut serde_json::Value, key: &str, delta: i64) {
 /// session/message/tool/turn/subagent 计数）以空串或 0 补齐。
 fn rollup_source_cte(from_ph: u8, to_ph: u8, h_from_ph: u8, h_to_ph: u8) -> String {
     // 两端明细各自做索引范围定位。无完整小时则只读一段原始选区，避免在整点重复。
+    let edge_columns = "started_at, node_id, collector_id, client_id, source_id, project_id,
+        provider_normalized, model_normalized, input_tokens, output_tokens, cache_read_tokens,
+        cache_write_tokens, reasoning_tokens, reported_cost_micro_usd,
+        calculated_cost_micro_usd, estimated_cost_micro_usd";
     format!(
         r#"WITH edge_calls AS (
-            SELECT * FROM model_calls
+            SELECT {edge_columns} FROM model_calls
             WHERE started_at >= ?{from_ph}
               AND started_at < CASE WHEN ?{h_from_ph} < ?{h_to_ph} THEN ?{h_from_ph} ELSE ?{to_ph} END
             UNION ALL
-            SELECT * FROM model_calls
+            SELECT {edge_columns} FROM model_calls
             WHERE ?{h_from_ph} < ?{h_to_ph}
               AND started_at >= ?{h_to_ph} AND started_at < ?{to_ph}
         ), rollup_src AS (

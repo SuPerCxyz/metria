@@ -14,6 +14,29 @@ pub fn pricing_engine(db: &HubDb) -> metria_pricing::PricingEngine {
     engine
 }
 
+pub(crate) fn needs_pricing(payload: &Value) -> bool {
+    ![
+        "reported_micro_usd",
+        "calculated_micro_usd",
+        "estimated_micro_usd",
+    ]
+    .iter()
+    .any(|key| {
+        payload
+            .get("cost")
+            .and_then(|v| v.get(*key))
+            .and_then(Value::as_i64)
+            .is_some()
+    })
+}
+
+pub(crate) fn usage_model(payload: &Value) -> Option<&str> {
+    payload
+        .get("model_normalized")
+        .or_else(|| payload.get("model_raw"))
+        .and_then(Value::as_str)
+}
+
 /// 在 usage 落库前即时补齐费用。无可靠价格时保持 null，不硬造 0。
 pub fn price_usage_payload(
     engine: &metria_pricing::PricingEngine,
@@ -28,25 +51,10 @@ pub fn price_usage_payload(
         cache_write: token("cache_write"),
         reasoning: token("reasoning"),
     };
-    let existing = payload
-        .get("cost")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    if [
-        "reported_micro_usd",
-        "calculated_micro_usd",
-        "estimated_micro_usd",
-    ]
-    .iter()
-    .any(|key| existing.get(*key).and_then(Value::as_i64).is_some())
-    {
+    if !needs_pricing(payload) {
         return Ok(());
     }
-    let reported = existing.get("reported_micro_usd").and_then(Value::as_i64);
-    let model = payload
-        .get("model_normalized")
-        .or_else(|| payload.get("model_raw"))
-        .and_then(Value::as_str);
+    let model = usage_model(payload);
     let provider = payload
         .get("provider_normalized")
         .or_else(|| payload.get("provider_raw"))
@@ -58,7 +66,7 @@ pub fn price_usage_payload(
         .map(|ts| ts.with_timezone(&chrono::Utc))
         .unwrap_or_else(chrono::Utc::now);
     let cost = engine
-        .compute(&usage, model, provider, at, reported)
+        .compute(&usage, model, provider, at, None)
         .map_err(|e| e.to_string())?;
     if !cost.pricing_available {
         return Ok(());
