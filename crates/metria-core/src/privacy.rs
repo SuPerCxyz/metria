@@ -14,6 +14,17 @@ pub fn hash_path(path: &str) -> ContentHash {
     ContentHash::hash_str(path)
 }
 
+/// 将 Codex 账号标识转换为可跨节点合并的域隔离哈希。
+///
+/// 原始账号标识只在 Agent 本地参与哈希，不写入游标、事件、数据库或日志。
+pub fn hash_codex_account_id(raw: &str) -> ContentHash {
+    const DOMAIN: &[u8] = b"metria:codex-account:v1:";
+    let mut bytes = Vec::with_capacity(DOMAIN.len() + raw.len());
+    bytes.extend_from_slice(DOMAIN);
+    bytes.extend_from_slice(raw.as_bytes());
+    ContentHash::from_bytes(&bytes)
+}
+
 /// 脱敏文本：擦除常见敏感模式。
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_string();
@@ -74,6 +85,18 @@ mod tests {
         let h = hash_path("/home/user/projects/secret-repo");
         assert!(!h.as_str().contains("secret-repo"));
         assert_eq!(h.as_str().len(), 64);
+    }
+
+    #[test]
+    fn codex_account_hash_is_stable_and_domain_separated() {
+        let a = hash_codex_account_id("acct-synthetic-1");
+        let b = hash_codex_account_id("acct-synthetic-1");
+        let c = hash_codex_account_id("acct-synthetic-2");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, hash_path("acct-synthetic-1"));
+        assert_eq!(a.as_str().len(), 64);
+        assert!(!a.as_str().contains("acct-synthetic"));
     }
 
     #[test]

@@ -19,8 +19,8 @@ pub trait SourceAdapter {
 }
 ```
 
-`ScanBatch` 输出：`sessions / turns / messages / model_calls / usage_events / tool_events /
-subagent_relations / next_cursor / warnings / source_errors`。类型中的旧
+`ScanBatch` 输出：`sessions / turns / messages / model_calls / usage_events / quota_snapshots /
+tool_events / subagent_relations / next_cursor / warnings / source_errors`。类型中的旧
 `traffic_estimates` / `traffic_profile_samples` 仅为协议升级兼容保留，普通 Agent 不填充；
 实时 TTFT/Token/s/观测字节由原生 `metria observe` 单独产生。
 
@@ -29,7 +29,7 @@ subagent_relations / next_cursor / warnings / source_errors`。类型中的旧
 | Adapter | 数据源 | 解析要点 | 游标 |
 |---|---|---|---|
 | claude-code | `projects/*/*.jsonl` + 扁平布局 | modern entry（type/user/assistant/message.usage/cache_*/tool_use/tool_result/summary/ai-title）；turn 分组；Task tool_use 的 `leafUuid` 推导子代理关系 | JSONL offset+inode |
-| codex | `sessions/<id>/*.jsonl` | session_meta / user_message / token_count(last_token_usage) / response_item(message/reasoning/custom_tool_call/output)；兼容新 rollout 的 `task_started`(turn_id) + `item_completed`(UserMessage/AgentMessage/Reasoning/工具类)；`previous_response_id` → stateful_reference；重复 token_count 去重；全零 usage 不产假调用；调用起点/首个可观察输出/末输出由可证明事件推导，缺事件保持 null；`input` 扣除 cached/cache_write、`output` 扣除 reasoning 归一到 Metria 口径 | JSONL offset |
+| codex | `sessions/<id>/*.jsonl` | session_meta / user_message / token_count(last_token_usage + rate_limits) / response_item(message/reasoning/custom_tool_call/output)；兼容新 rollout 的 `task_started`(turn_id) + `item_completed`(UserMessage/AgentMessage/Reasoning/工具类)；`previous_response_id` → stateful_reference；重复 token_count 去重；全零 usage 不产假调用；调用起点/首个可观察输出/末输出由可证明事件推导，缺事件保持 null；`input` 扣除 cached/cache_write、`output` 扣除 reasoning 归一到 Metria 口径；订阅额度按账号哈希与动态窗口采集 | JSONL offset |
 | opencode | 全局 `opencode.db` + `project/*/storage/**/*.db` | 只读打开（READ_ONLY+busy_timeout+query_only，不改 PRAGMA/不 migration）；message/part(text/reasoning/tool/step)；session.cost→reported；parent_id→subagent | SQLite rowid 增量 |
 
 ### 2.1 Token 口径归一化
@@ -41,6 +41,13 @@ Adapter 必须把客户端上报的 Token 归一到 Metria 的统一口径后再
 - `reasoning_tokens`：单独计列、单独按推理单价计费，不得换算为响应字节。
 
 总 Token 口径（v2）为 `input + output + reasoning + cache_read + cache_write`，即含缓存读写。
+
+### 2.2 Codex 订阅额度边界
+
+- 从 `session_meta.creator_account_id` 计算带 `metria:codex-account:v1:` 域前缀的 BLAKE3 哈希；原始账号 ID 不进入游标、事件或日志。
+- 从 `token_count.payload.rate_limits` 采集 `limit_id`、`plan_type`、`primary`/`secondary` 的 `used_percent`、`window_minutes`、`resets_at`；百分比用 basis point 整数表示，窗口按账号实际值展示（如 300/10080 分钟），缺失窗口不补 0。
+- `custom` provider 只要携带账号作用域和 Codex 额度桶仍采集；缺账号作用域、第三方模型无额度窗口或未知桶不产生订阅额度事件。额度字段损坏时只告警，不阻断同事件的 Token/调用。
+- rollout 只提供额度快照，不包含剩余重置卡、卡片 ID 或“本次使用了重置卡”的字段；Adapter 不调用 Codex app-server，也不修改客户端配置或请求链路。
 
 ## 3. 解析健壮性要求（硬性）
 

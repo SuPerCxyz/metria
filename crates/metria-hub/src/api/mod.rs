@@ -26,6 +26,7 @@ use metria_storage::rusqlite::types::Value as SqlValue;
 pub mod handlers_cursor;
 pub mod handlers_misc;
 pub mod handlers_query;
+pub mod handlers_quota;
 pub mod handlers_report;
 pub mod oidc;
 use handlers_misc::*;
@@ -162,6 +163,14 @@ pub fn app_router(state: AppState) -> Router {
         .route("/api/v1/sessions/{id}/timeline", get(session_timeline))
         .route("/api/v1/sessions/{id}/stats", get(session_stats))
         .route("/api/v1/data-quality", get(data_quality))
+        .route(
+            "/api/v1/quota/accounts",
+            get(handlers_quota::quota_accounts),
+        )
+        .route(
+            "/api/v1/quota/accounts/{id}/history",
+            get(handlers_quota::quota_history),
+        )
         .route("/api/v1/shares", post(share_create).get(share_list))
         .route("/api/v1/shares/audits", get(share_audits))
         .route("/api/v1/shares/{slug}", axum::routing::delete(share_delete))
@@ -431,6 +440,7 @@ fn publish_ingest(st: &AppState, kind: &str) {
         "usage" => "usage.created",
         "call" => "call.updated",
         "session" => "session.updated",
+        "quota" => "quota.updated",
         _ => "rollup.updated",
     };
     st.sse.publish(event, "{}");
@@ -1348,6 +1358,7 @@ fn persist_batch(
                 st.db
                     .insert_usage_with(&event, v, resolved.as_deref().unwrap_or_default(), false)
             }
+            "quota" => HubDb::upsert_quota_snapshot_with(&event, v),
             "tool" => HubDb::insert_tool_with(&event, v),
             "subagent" => HubDb::insert_subagent_with(&event, v),
             other => Err(metria_storage::StorageError::Query(format!(
@@ -1514,6 +1525,8 @@ fn event_identity_key(ev: &BatchEvent) -> Option<String> {
             Some(format!("{}:{}", ev.kind, id("id")?))
         }
         "usage" => id("event_id").map(|event_id| format!("usage:{event_id}")),
+        // quota 用状态表主键和 observed_at 处理新鲜度：同批不同窗口/时间不能合并成一个键。
+        "quota" => None,
         _ => None,
     }
 }
@@ -1545,6 +1558,7 @@ fn event_timestamp(kind: &str, v: &serde_json::Value) -> Option<DateTime<Utc>> {
             .or_else(|| v.get("started_at"))
             .and_then(|x| x.as_str()),
         "usage" => v.get("timestamp").and_then(|x| x.as_str()),
+        "quota" => v.get("observed_at").and_then(|x| x.as_str()),
         "message" | "tool" | "subagent" => v.get("created_at").and_then(|x| x.as_str()),
         _ => None,
     }?;
@@ -2308,5 +2322,54 @@ mod ingest_batch_tests {
         assert_eq!(dirty.len(), 2, "call/usage 跨小时应失效两个小时");
         assert!(dirty.contains(&crate::perfrollup::hour_bucket(call_hour)));
         assert!(dirty.contains(&crate::perfrollup::hour_bucket(usage_hour)));
+    }
+
+    #[test]
+    fn quota_bad_event_is_rolled_back_without_losing_valid_snapshot() {
+        let st = test_state("quota-isolation");
+        let account = metria_core::privacy::hash_codex_account_id("acct-synthetic-unit")
+            .as_str()
+            .to_string();
+        let observed_at = Utc::now().to_rfc3339();
+        let quota = |used_percent_bp: i64| {
+            json!({
+                "schema_version": 1,
+                "client_id": "codex",
+                "account_key": account,
+                "node_id": "node-unit",
+                "source_id": "source-unit",
+                "limit_id": "codex",
+                "plan_type": "plus",
+                "window_minutes": 300,
+                "used_percent_bp": used_percent_bp,
+                "resets_at": null,
+                "observed_at": observed_at,
+            })
+        };
+        let response = process_batch(
+            &st,
+            &batch(vec![
+                BatchEvent {
+                    kind: "quota".into(),
+                    event_id: "blake3:quota-unit-valid".into(),
+                    payload: quota(1_000),
+                },
+                BatchEvent {
+                    kind: "quota".into(),
+                    event_id: "blake3:quota-unit-invalid".into(),
+                    payload: quota(10_001),
+                },
+            ]),
+            0,
+        );
+        assert_eq!(response.accepted.len(), 1);
+        assert_eq!(response.failed.len(), 1);
+        assert_eq!(response.failed[0].event_id, "blake3:quota-unit-invalid");
+        let count: i64 = {
+            let c = st.db.read_conn();
+            c.query_row("SELECT COUNT(*) FROM quota_window_states", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count, 1, "坏额度事件只回滚自己，有效额度仍保留");
     }
 }

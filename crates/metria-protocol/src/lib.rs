@@ -139,7 +139,7 @@ pub struct UploadBatch {
 /// 批次内单条归一化事件。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchEvent {
-    /// 事件类型：session / call / usage / traffic / tool / subagent
+    /// 事件类型：session / call / usage / quota / traffic / tool / subagent
     pub kind: String,
     pub event_id: String,
     pub payload: serde_json::Value,
@@ -221,6 +221,8 @@ pub fn validate_batch(batch: &UploadBatch) -> Result<(), String> {
     for e in &batch.events {
         if e.kind == "call" {
             validate_call_payload(&e.payload)?;
+        } else if e.kind == "quota" {
+            validate_quota_payload(&e.payload)?;
         }
         let s = serde_json::to_string(&e.payload).map_err(|e| e.to_string())?;
         if s.len() > limits::MAX_EVENT_BYTES {
@@ -242,6 +244,78 @@ pub fn validate_batch(batch: &UploadBatch) -> Result<(), String> {
     }
     if total > limits::MAX_UNCOMPRESSED_BODY {
         return Err("解压后超过大小上限".into());
+    }
+    Ok(())
+}
+
+/// 校验订阅额度快照载荷；未知字段保持前向兼容。
+fn validate_quota_payload(payload: &serde_json::Value) -> Result<(), String> {
+    let required_text = |key: &str, max_len: usize| -> Result<&str, String> {
+        let value = payload
+            .get(key)
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| format!("quota.{key} 必须是字符串"))?;
+        if value.trim().is_empty() || value.len() > max_len {
+            return Err(format!("quota.{key} 长度非法"));
+        }
+        Ok(value)
+    };
+
+    if let Some(version) = payload.get("schema_version").filter(|v| !v.is_null()) {
+        if version.as_u64() != Some(1) {
+            return Err("quota.schema_version 不受支持".into());
+        }
+    }
+    if let Some(event_id) = payload.get("event_id").filter(|v| !v.is_null()) {
+        let Some(event_id) = event_id.as_str() else {
+            return Err("quota.event_id 必须是字符串".into());
+        };
+        if !valid_event_id(event_id) {
+            return Err("quota.event_id 长度非法".into());
+        }
+    }
+    required_text("client_id", 64)?;
+    let account = required_text("account_key", 64)?;
+    if account.len() != 64 || !account.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("quota.account_key 必须是 64 位十六进制哈希".into());
+    }
+    required_text("node_id", 128)?;
+    required_text("source_id", 128)?;
+    required_text("limit_id", 64)?;
+    if let Some(plan) = payload.get("plan_type").filter(|v| !v.is_null()) {
+        let Some(plan) = plan.as_str() else {
+            return Err("quota.plan_type 必须是字符串".into());
+        };
+        if plan.trim().is_empty() || plan.len() > 64 {
+            return Err("quota.plan_type 长度非法".into());
+        }
+    }
+    let window_minutes = payload
+        .get("window_minutes")
+        .and_then(|value| value.as_i64())
+        .ok_or_else(|| "quota.window_minutes 必须是整数".to_string())?;
+    if !(1..=metria_core::model::QUOTA_WINDOW_MINUTES_MAX).contains(&window_minutes) {
+        return Err("quota.window_minutes 超出允许范围".into());
+    }
+    let used_percent_bp = payload
+        .get("used_percent_bp")
+        .and_then(|value| value.as_i64())
+        .ok_or_else(|| "quota.used_percent_bp 必须是整数".to_string())?;
+    if !(0..=i64::from(metria_core::model::QUOTA_PERCENT_BP_MAX)).contains(&used_percent_bp) {
+        return Err("quota.used_percent_bp 超出允许范围".into());
+    }
+    for key in ["observed_at", "resets_at"] {
+        let Some(value) = payload.get(key).filter(|v| !v.is_null()) else {
+            if key == "observed_at" {
+                return Err("quota.observed_at 不能为空".into());
+            }
+            continue;
+        };
+        let Some(raw) = value.as_str() else {
+            return Err(format!("quota.{key} 必须是 RFC3339 时间"));
+        };
+        chrono::DateTime::parse_from_rfc3339(raw)
+            .map_err(|_| format!("quota.{key} 必须是 RFC3339 时间"))?;
     }
     Ok(())
 }
@@ -369,6 +443,7 @@ pub fn valid_kind(kind: &str) -> bool {
             | "source_sync"
             | "call"
             | "usage"
+            | "quota"
             | "message"
             | "traffic"
             | "tool"
@@ -387,7 +462,77 @@ mod tests {
         assert!(valid_kind("tool"));
         assert!(valid_kind("subagent"));
         assert!(valid_kind("source_sync"));
+        assert!(valid_kind("quota"));
         assert!(!valid_kind("unknown_kind"));
+    }
+
+    fn quota_payload() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1,
+            "event_id": "blake3:quota-valid-state",
+            "client_id": "codex",
+            "account_key": "a".repeat(64),
+            "node_id": "node-1",
+            "source_id": "source-1",
+            "limit_id": "codex",
+            "plan_type": "plus",
+            "window_minutes": 300,
+            "used_percent_bp": 1350,
+            "resets_at": "2027-01-01T00:00:00Z",
+            "observed_at": "2026-12-31T10:00:00Z"
+        })
+    }
+
+    fn quota_batch(payload: serde_json::Value) -> UploadBatch {
+        UploadBatch {
+            schema_version: limits::SCHEMA_VERSION,
+            batch_id: "batch-quota".into(),
+            node_id: "node-1".into(),
+            collector_id: "collector-1".into(),
+            agent_version: "test".into(),
+            events: vec![BatchEvent {
+                kind: "quota".into(),
+                event_id: "blake3:quota-valid-state".into(),
+                payload,
+            }],
+        }
+    }
+
+    #[test]
+    fn accepts_valid_quota_payload() {
+        assert!(validate_batch(&quota_batch(quota_payload())).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_quota_payload_fields() {
+        let mut too_high = quota_payload();
+        too_high["used_percent_bp"] = serde_json::json!(10_001);
+        assert!(validate_batch(&quota_batch(too_high))
+            .unwrap_err()
+            .contains("used_percent_bp"));
+
+        let mut negative = quota_payload();
+        negative["used_percent_bp"] = serde_json::json!(-1);
+        assert!(validate_batch(&quota_batch(negative)).is_err());
+
+        let mut bad_window = quota_payload();
+        bad_window["window_minutes"] = serde_json::json!(0);
+        assert!(validate_batch(&quota_batch(bad_window)).is_err());
+
+        let mut bad_account = quota_payload();
+        bad_account["account_key"] = serde_json::json!("short");
+        assert!(validate_batch(&quota_batch(bad_account)).is_err());
+
+        let mut bad_time = quota_payload();
+        bad_time["observed_at"] = serde_json::json!("not-a-time");
+        assert!(validate_batch(&quota_batch(bad_time)).is_err());
+
+        let mut missing_observed = quota_payload();
+        missing_observed
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_at");
+        assert!(validate_batch(&quota_batch(missing_observed)).is_err());
     }
 
     fn batch(payload: serde_json::Value) -> UploadBatch {

@@ -27,6 +27,11 @@ const NAV_ICONS = {
     <rect width="7" height="9" x="14" y="12" rx="1" />
     <rect width="7" height="5" x="3" y="16" rx="1" />
   </>),
+  quota: navIcon(<>
+    <path d="M4 15a8 8 0 1 1 16 0" />
+    <path d="m12 15 4-4" />
+    <path d="M4 19h16" />
+  </>),
   analytics: navIcon(<>
     <path d="M3 3v18h18" />
     <path d="m7 16 4-5 4 3 5-7" />
@@ -74,6 +79,7 @@ const NAV_GROUPS = [
     label: '监控',
     items: [
       { to: '/', label: '总览', icon: NAV_ICONS.overview, end: true },
+      { to: '/quota', label: '订阅额度', icon: NAV_ICONS.quota },
       { to: '/analytics', label: '使用分析', icon: NAV_ICONS.analytics },
       { to: '/sessions', label: '会话', icon: NAV_ICONS.sessions },
       { to: '/calls', label: '调用', icon: NAV_ICONS.calls },

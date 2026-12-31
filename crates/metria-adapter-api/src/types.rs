@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use metria_core::model::{
-    CacheTransportBehavior, ContentHash, ContextTransportMode, Message, ModelCall,
+    CacheTransportBehavior, ContentHash, ContextTransportMode, Message, ModelCall, QuotaSnapshot,
     ReconstructionQuality, Session, SourceCursor, SourceError, SourceStatus, SubagentRelation,
     ToolEvent, TrafficEstimate, TrafficProfileSample, Turn, UsageEvent,
 };
@@ -63,6 +63,7 @@ pub struct ScanBatch {
     pub messages: Vec<Message>,
     pub model_calls: Vec<ModelCall>,
     pub usage_events: Vec<UsageEvent>,
+    pub quota_snapshots: Vec<QuotaSnapshot>,
     pub tool_events: Vec<ToolEvent>,
     pub subagent_relations: Vec<SubagentRelation>,
     pub traffic_estimates: Vec<TrafficEstimate>,

@@ -187,17 +187,20 @@ pub fn run(db: &HubDb) -> Result<ArchiveReport, StorageError> {
     // 与性能预聚合 / rollup 重建互斥：避免重建在明细被分批删除的中间状态读取数据。
     let _guard = db.rebuild_guard();
     let target = (Utc::now() - Duration::days(policy.retention_days)).to_rfc3339();
-    let Some(earliest) = earliest_detail(db) else {
-        return Ok(ArchiveReport {
-            skipped: true,
-            ..Default::default()
-        });
-    };
-    if earliest >= target {
+    let earliest = earliest_detail(db);
+    let quota_earliest = quota_earliest_observed(db);
+    let has_expired_detail = earliest
+        .as_deref()
+        .is_some_and(|value| value < target.as_str());
+    let has_expired_quota = quota_earliest
+        .as_deref()
+        .is_some_and(|value| value < target.as_str());
+    if !has_expired_detail && !has_expired_quota {
         // 没有超期明细：不动库，也不重复生成备份
+        let any_detail = earliest.is_some() || quota_earliest.is_some();
         return Ok(ArchiveReport {
             skipped: true,
-            watermark: watermark(db).or(Some(target)),
+            watermark: watermark(db).or_else(|| any_detail.then_some(target)),
             ..Default::default()
         });
     }
@@ -227,7 +230,10 @@ pub fn run(db: &HubDb) -> Result<ArchiveReport, StorageError> {
     // 4) 计价匹配：用量行归档后其匹配记录成为孤儿，一并回收
     deleted += delete_orphan_pricing_matches(db)?;
 
-    // 4) 回收空闲页并按页数差计量释放空间（auto_vacuum=INCREMENTAL 时才有效，
+    // 5) 额度账号：窗口状态和节点关联清理后，删除没有有效窗口的空壳账号
+    deleted += delete_orphan_quota_accounts(db)?;
+
+    // 6) 回收空闲页并按页数差计量释放空间（auto_vacuum=INCREMENTAL 时才有效，
     //    否则如实记 0，不虚报“已释放”）
     let freed_bytes = reclaim_and_measure(db, pages_before, page_size);
     let freed_total = db
@@ -313,7 +319,58 @@ fn detail_tables() -> &'static [(&'static str, &'static str)] {
         ("messages", "created_at"),
         ("tool_events", "started_at"),
         ("traffic_estimates", "calculated_at"),
+        ("quota_window_states", "last_observed_at"),
+        ("quota_reporting_nodes", "last_observed_at"),
     ]
+}
+
+/// 额度状态或节点关联中最早的最后观测时间；归档判断不依赖是否存在 model_calls。
+fn quota_earliest_observed(db: &HubDb) -> Option<String> {
+    let c = db.conn();
+    let states: Option<String> = c
+        .query_row(
+            "SELECT MIN(last_observed_at) FROM quota_window_states",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    let nodes: Option<String> = c
+        .query_row(
+            "SELECT MIN(last_observed_at) FROM quota_reporting_nodes",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    match (states, nodes) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn delete_orphan_quota_accounts(db: &HubDb) -> Result<i64, StorageError> {
+    let c = db.conn();
+    let orphan_nodes = c.execute(
+        "DELETE FROM quota_reporting_nodes
+         WHERE account_key IN (
+             SELECT qa.account_key FROM quota_accounts qa
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM quota_window_states qs WHERE qs.account_key = qa.account_key
+             )
+         )",
+        [],
+    )?;
+    let orphan_accounts = c.execute(
+        "DELETE FROM quota_accounts
+         WHERE NOT EXISTS (
+             SELECT 1 FROM quota_window_states qs WHERE qs.account_key = quota_accounts.account_key
+         )",
+        [],
+    )?;
+    Ok((orphan_nodes + orphan_accounts) as i64)
 }
 
 /// 单批删除：`rowid IN (SELECT ... LIMIT n)`，事务小、可中断、可续跑。

@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use metria_core::model::{
-    CacheTransportBehavior, CallGranularity, ContextTransportMode, Id, Message, ModelCall, Session,
-    SessionStatus, SubagentRelation, ToolEvent, TrafficEstimate, Turn, UsageEvent,
-    UsageGranularity, UsageSource,
+    CacheTransportBehavior, CallGranularity, ContextTransportMode, EventId, Id, Message, ModelCall,
+    QuotaSnapshot, Session, SessionStatus, SubagentRelation, ToolEvent, TrafficEstimate, Turn,
+    UsageEvent, UsageGranularity, UsageSource, QUOTA_SCHEMA_VERSION,
 };
 use metria_core::normalize::normalize_model;
+use metria_core::privacy::hash_codex_account_id;
 use metria_traffic::{estimate, EstimateInput};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,10 @@ pub struct TimingSnapshot {
 pub struct SessionSnapshot {
     pub source_session_id: String,
     pub started_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<metria_core::model::ContentHash>,
+    #[serde(default)]
+    pub account_checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_directory_hash: Option<metria_core::model::ContentHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +74,8 @@ impl Default for SessionSnapshot {
         Self {
             source_session_id: String::new(),
             started_at: Utc::now(),
+            account_key: None,
+            account_checked: false,
             working_directory_hash: None,
             provider_raw: None,
             provider_normalized: None,
@@ -156,6 +163,7 @@ pub struct SessionBuilder {
     pub tools: Vec<ToolEvent>,
     pub subagents: Vec<SubagentRelation>,
     pub traffic: Vec<TrafficEstimate>,
+    pub quota: Vec<QuotaSnapshot>,
     pub context_transport_mode: ContextTransportMode,
     pub cache_transport_behavior: CacheTransportBehavior,
     current_turn: Option<Id>,
@@ -176,6 +184,9 @@ pub struct SessionBuilder {
     last_usage_key: Option<UsageKey>,
     current_model_raw: Option<String>,
     current_model_normalized: Option<String>,
+    account_key: Option<metria_core::model::ContentHash>,
+    account_checked: bool,
+    quota_account_warning_emitted: bool,
     pub warnings: Vec<String>,
 }
 
@@ -232,6 +243,7 @@ impl SessionBuilder {
             tools: Vec::new(),
             subagents: Vec::new(),
             traffic: Vec::new(),
+            quota: Vec::new(),
             context_transport_mode: ContextTransportMode::FullContext,
             cache_transport_behavior: CacheTransportBehavior::FullContentSent,
             current_turn: None,
@@ -250,6 +262,9 @@ impl SessionBuilder {
             last_usage_key: None,
             current_model_raw: None,
             current_model_normalized: None,
+            account_key: None,
+            account_checked: false,
+            quota_account_warning_emitted: false,
             warnings: Vec::new(),
         }
     }
@@ -271,6 +286,31 @@ impl SessionBuilder {
                 provider.map(metria_core::normalize::normalize_provider);
         }
         let _ = cli_version;
+    }
+
+    /// 记录会话账号作用域。原始值只在本地参与哈希，不保存在 builder 或游标。
+    pub fn set_account(&mut self, creator_account_id: Option<&str>) {
+        self.account_checked = true;
+        if let Some(raw) = creator_account_id
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        {
+            self.account_key = Some(hash_codex_account_id(raw));
+        }
+    }
+
+    pub fn account_key(&self) -> Option<&metria_core::model::ContentHash> {
+        self.account_key.as_ref()
+    }
+
+    /// 缺少账号作用域时每条会话只提示一次，避免每个 token_count 重复刷告警。
+    pub fn note_missing_quota_account(&mut self) -> bool {
+        if self.quota_account_warning_emitted {
+            false
+        } else {
+            self.quota_account_warning_emitted = true;
+            true
+        }
     }
 
     /// 标记使用服务端状态引用（previous_response_id）。
@@ -298,6 +338,8 @@ impl SessionBuilder {
         SessionSnapshot {
             source_session_id: self.session.source_session_id.clone(),
             started_at: self.session.started_at,
+            account_key: self.account_key.clone(),
+            account_checked: self.account_checked,
             working_directory_hash: self.session.working_directory_hash.clone(),
             provider_raw: self.session.provider_raw.clone(),
             provider_normalized: self.session.provider_normalized.clone(),
@@ -320,6 +362,8 @@ impl SessionBuilder {
     /// 从快照恢复增量解析上下文；结果必须与有界回溯重放一致。
     pub fn apply_session_snapshot(&mut self, snapshot: &SessionSnapshot) {
         self.session.started_at = snapshot.started_at;
+        self.account_key = snapshot.account_key.clone();
+        self.account_checked = snapshot.account_checked;
         self.session.working_directory_hash = snapshot.working_directory_hash.clone();
         self.session.provider_raw = snapshot.provider_raw.clone();
         self.session.provider_normalized = snapshot.provider_normalized.clone();
@@ -823,6 +867,36 @@ impl SessionBuilder {
         self.note_call_completed();
     }
 
+    /// 将解析后的额度窗口转成不可变快照，并生成稳定状态事件 ID。
+    pub fn add_quota_snapshot(
+        &mut self,
+        window: &crate::entry::ParsedQuotaWindow,
+        observed_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        let account_key = self
+            .account_key
+            .clone()
+            .ok_or_else(|| "缺少账号作用域，无法生成额度快照".to_string())?;
+        let snapshot = QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            event_id: EventId::from_content("pending"),
+            client_id: self.ctx.client_id.clone(),
+            account_key,
+            node_id: self.ctx.node_id.clone(),
+            source_id: self.ctx.source_id.as_str().to_string(),
+            limit_id: window.limit_id.clone(),
+            plan_type: window.plan_type.clone(),
+            window_minutes: window.window_minutes,
+            used_percent_bp: window.used_percent_bp,
+            resets_at: window.resets_at,
+            observed_at,
+        }
+        .finalize()
+        .map_err(|e| format!("quota 事件校验失败: {e}"))?;
+        self.quota.push(snapshot);
+        Ok(())
+    }
+
     pub fn add_tool_use(
         &mut self,
         call_id: String,
@@ -889,6 +963,7 @@ impl SessionBuilder {
         Vec<ToolEvent>,
         Vec<SubagentRelation>,
         Vec<TrafficEstimate>,
+        Vec<QuotaSnapshot>,
     ) {
         self.session.ended_at = self.last_activity;
         if self.session.model_call_count > 0 {
@@ -908,6 +983,7 @@ impl SessionBuilder {
             self.tools,
             self.subagents,
             self.traffic,
+            self.quota,
         )
     }
 }

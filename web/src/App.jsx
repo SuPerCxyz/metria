@@ -20,6 +20,7 @@ import Overview from './pages/overview/Overview'
 
 // 低频页面按路由拆包；Overview 保留在首包，避免首屏多一次往返。
 const Analytics = lazy(() => import('./pages/analytics/Analytics'))
+const Quota = lazy(() => import('./pages/quota/Quota'))
 const Sessions = lazy(() => import('./pages/sessions/Sessions'))
 const SessionDetail = lazy(() => import('./pages/sessions/SessionDetail'))
 const Calls = lazy(() => import('./pages/calls/Calls'))
@@ -71,6 +72,7 @@ function App() {
               <Route path="/oidc-callback" element={<OidcCallback />} />
               <Route element={<RequireAuth><AppLayout /></RequireAuth>}>
                 <Route path="/" element={<ErrorBoundary><Overview /></ErrorBoundary>} />
+                <Route path="/quota" element={<ErrorBoundary><LazyPage><Quota /></LazyPage></ErrorBoundary>} />
                 <Route path="/analytics" element={<ErrorBoundary><LazyPage><Analytics /></LazyPage></ErrorBoundary>} />
                 <Route path="/sessions" element={<ErrorBoundary><LazyPage><Sessions /></LazyPage></ErrorBoundary>} />
                 <Route path="/sessions/:id" element={<ErrorBoundary><LazyPage><SessionDetail /></LazyPage></ErrorBoundary>} />

@@ -7,6 +7,7 @@ import MetricCard from '../../components/cards/MetricCard'
 import TrendChart, { TOKEN_COLORS } from '../../components/charts/TrendChart'
 import DailyUsageChart from '../../components/charts/DailyUsageChart'
 import ActivityHeatmap from '../../components/charts/ActivityHeatmap'
+import QuotaOverview from '../../components/quota/QuotaOverview'
 import RankingList from '../../components/cards/RankingList'
 import Segmented from '../../components/ui/Segmented'
 import { ErrorState, LoadingSkeleton, EmptyState, ArchiveNotice } from '../../components/feedback/Feedback'
@@ -285,6 +286,8 @@ export default function Overview() {
           <MetricCard span="xl:col-span-2" label="节点在线" value={isAvailable(o.collectors) ? `${o.collectors_online ?? 0} / ${o.collectors}` : '—'} sub={isAvailable(o.collectors) ? `${o.nodes ?? 0} 节点 · ${o.projects ?? 0} 项目` : '当前范围暂无采集器数据'} hint="在线采集器 / 总数" />
         </div>
       </div>
+
+      <QuotaOverview />
 
       <div className="mt-3" ref={performance.ref}>
         <h2 className="text-sm font-semibold text-gray-400 dark:text-gray-500 uppercase tracking-wide mb-2">消息与数据状态</h2>

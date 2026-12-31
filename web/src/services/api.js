@@ -104,3 +104,23 @@ export function usageRangeParams(range, filters = {}) {
     include_subagents: filters.includeSubagents ? true : undefined,
   }
 }
+
+// GPT 订阅额度：账号级结果不随全局时间/节点/模型筛选变化。
+export const QUOTA_ACCOUNTS_QUERY_KEY = 'quota-accounts'
+
+export function quotaAccounts() {
+  return api('/quota/accounts')
+}
+
+export function quotaHistoryKey(accountId, window, days) {
+  return `quota-history:${accountId}:${window?.limit_id || 'unknown'}:${window?.window_minutes ?? 'unknown'}:${days}`
+}
+
+export function quotaHistory(accountId, window, days) {
+  const params = q({
+    limit_id: window?.limit_id,
+    window_minutes: window?.window_minutes,
+    days,
+  })
+  return api(`/quota/accounts/${encodeURIComponent(accountId)}/history${params}`)
+}

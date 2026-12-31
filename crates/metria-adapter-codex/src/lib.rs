@@ -6,7 +6,7 @@ pub mod entry;
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use metria_adapter_api::types::{
@@ -20,8 +20,9 @@ use metria_core::model::{
 
 use build::{entry_time, jsonl_cursor, BuildCtx, SessionBuilder, SessionSnapshot};
 use entry::{
-    model_name_from, MessagePayload, RawEvent, ReasoningPayload, SessionMeta, TokenCount,
-    ToolCallOutputPayload, ToolCallPayload, TurnContextPayload, UserMessagePayload,
+    model_name_from, parse_subscription_quota, MessagePayload, RawEvent, ReasoningPayload,
+    SessionMeta, TokenCountInfo, ToolCallOutputPayload, ToolCallPayload, TurnContextPayload,
+    UserMessagePayload,
 };
 
 /// 单行上限。
@@ -152,6 +153,10 @@ impl SourceAdapter for CodexAdapter {
             Some(snap) => {
                 let builder = state.builder(&ctx, &snap.source_session_id, snap.started_at);
                 builder.apply_session_snapshot(snap);
+                // 旧版游标没有账号哈希：只在文件已有新字节时做一次有界文件头恢复。
+                if !snap.account_checked && offset > 0 {
+                    restore_account_from_header(path, &ctx, &mut state, &mut entry_warnings)?;
+                }
             }
             None => {
                 bootstrap_incremental_context(path, offset, &mut state, &ctx, &mut entry_warnings)?
@@ -189,7 +194,8 @@ impl SourceAdapter for CodexAdapter {
 
         let mut batches = ScanBatch::default();
         for (_, b) in state.builders {
-            let (mut s, turns, messages, mut calls, usage, tools, subagents, _traffic) = b.finish();
+            let (mut s, turns, messages, mut calls, usage, tools, subagents, _traffic, quota) =
+                b.finish();
             s.estimated_request_bytes = None;
             s.estimated_response_bytes = None;
             s.estimated_total_bytes = None;
@@ -202,6 +208,7 @@ impl SourceAdapter for CodexAdapter {
             batches.messages.extend(messages);
             batches.model_calls.extend(calls);
             batches.usage_events.extend(usage);
+            batches.quota_snapshots.extend(quota);
             batches.tool_events.extend(tools);
             batches.subagent_relations.extend(subagents);
         }
@@ -258,6 +265,53 @@ impl SourceAdapter for CodexAdapter {
             response_reconstruction_quality: ReconstructionQuality::Complete,
         }
     }
+}
+
+/// 仅用于升级前游标：从 rollout 首行有界读取 `session_meta`，恢复账号哈希。
+fn restore_account_from_header(
+    path: &Path,
+    ctx: &BuildCtx,
+    state: &mut ScanState,
+    warnings: &mut Vec<String>,
+) -> Result<(), AdapterError> {
+    const HEADER_READ_LIMIT: u64 = 1024 * 1024;
+    let file = File::open(path).map_err(|e| AdapterError::NotReadable {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    let mut reader = BufReader::new(file.take(HEADER_READ_LIMIT));
+    let mut buf = Vec::with_capacity(16 * 1024);
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 || !buf.ends_with(b"\n") {
+            break;
+        }
+        let Some(event) = parse_bootstrap_event(path, &buf, warnings) else {
+            continue;
+        };
+        if event.event_type != "session_meta" {
+            continue;
+        }
+        match serde_json::from_value::<SessionMeta>(
+            event.payload.unwrap_or_else(|| serde_json::json!({})),
+        ) {
+            Ok(meta) => {
+                if let Some(sid) = state.current.clone() {
+                    state
+                        .builder(ctx, &sid, utc_now())
+                        .set_account(meta.creator_account_id.as_deref());
+                }
+            }
+            Err(e) => warnings.push(format!("账号恢复时 session_meta 解析失败: {e}")),
+        }
+        return Ok(());
+    }
+    warnings.push(format!(
+        "{}: 增量游标缺少账号快照且未在文件头找到 session_meta",
+        path.display()
+    ));
+    Ok(())
 }
 
 /// 增量游标通常已经越过 `session_meta` 和最近的 `turn_context`。在读取新增尾部前，
@@ -521,6 +575,7 @@ fn process_event(state: &mut ScanState, ctx: &BuildCtx, event: &RawEvent) -> Res
             meta.cli_version.as_deref(),
             meta.model_provider.as_deref(),
         );
+        builder.set_account(meta.creator_account_id.as_deref());
         return Ok(());
     }
 
@@ -612,31 +667,59 @@ fn process_event_msg(
             }
         }
         "token_count" => {
-            let p: TokenCount = serde_json::from_value(payload)
-                .map_err(|e| format!("token_count 解析失败: {e}"))?;
-            if let Some(info) = p.info {
-                if let Some(u) = info.last_token_usage {
-                    // 全零 usage 视为无实际调用（客户端在会话开始/结束上报的空统计），不产生假调用
-                    let zero = u.input_tokens.unwrap_or(0) == 0
-                        && u.output_tokens.unwrap_or(0) == 0
-                        && u.reasoning_output_tokens.unwrap_or(0) == 0;
-                    if zero {
-                        return Ok(());
+            let mut token_warnings = Vec::new();
+            if let Some(raw_rate_limits) = payload.get("rate_limits").filter(|v| !v.is_null()) {
+                let (windows, mut quota_warnings) = parse_subscription_quota(raw_rate_limits);
+                token_warnings.append(&mut quota_warnings);
+                if !windows.is_empty() {
+                    if builder.account_key().is_some() {
+                        if let Some(observed_at) = event.timestamp.as_deref().and_then(entry_time) {
+                            for window in &windows {
+                                if let Err(e) = builder.add_quota_snapshot(window, observed_at) {
+                                    token_warnings.push(e);
+                                }
+                            }
+                        } else {
+                            token_warnings.push("token_count 缺少有效时间戳，跳过额度快照".into());
+                        }
+                    } else if builder.note_missing_quota_account() {
+                        token_warnings
+                            .push("token_count 含订阅额度但缺少账号作用域，已跳过".into());
                     }
-                    let turn = builder.ensure_turn(at);
-                    let response_text = take_turn_response(builder);
-                    builder.add_call(
-                        turn,
-                        at,
-                        u.input_tokens,
-                        u.output_tokens,
-                        u.cached_input_tokens,
-                        u.cache_write_input_tokens,
-                        u.reasoning_output_tokens,
-                        None,
-                        response_text,
-                    );
                 }
+            }
+
+            // 与额度解析分开，任一侧字段损坏都不阻断另一侧。
+            if let Some(info_value) = payload.get("info").filter(|v| !v.is_null()) {
+                match serde_json::from_value::<TokenCountInfo>(info_value.clone()) {
+                    Ok(info) => {
+                        if let Some(u) = info.last_token_usage {
+                            // 全零 usage 视为无实际调用（客户端在会话开始/结束上报的空统计），不产生假调用
+                            let zero = u.input_tokens.unwrap_or(0) == 0
+                                && u.output_tokens.unwrap_or(0) == 0
+                                && u.reasoning_output_tokens.unwrap_or(0) == 0;
+                            if !zero {
+                                let turn = builder.ensure_turn(at);
+                                let response_text = take_turn_response(builder);
+                                builder.add_call(
+                                    turn,
+                                    at,
+                                    u.input_tokens,
+                                    u.output_tokens,
+                                    u.cached_input_tokens,
+                                    u.cache_write_input_tokens,
+                                    u.reasoning_output_tokens,
+                                    None,
+                                    response_text,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => token_warnings.push(format!("token_count.info 解析失败: {e}")),
+                }
+            }
+            if !token_warnings.is_empty() {
+                return Err(token_warnings.join("；"));
             }
         }
         _ => {}

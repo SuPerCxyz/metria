@@ -20,6 +20,10 @@ export async function resolve(specifier, context, nextResolve) {
 }
 
 export async function load(url, context, nextLoad) {
+  if (url.endsWith('.json')) {
+    const source = await readFile(fileURLToPath(url), 'utf8')
+    return { format: 'module', source: `export default ${source};`, shortCircuit: true }
+  }
   if (url.endsWith('.jsx')) {
     const source = await readFile(fileURLToPath(url), 'utf8')
     const { code } = await transform(source, {

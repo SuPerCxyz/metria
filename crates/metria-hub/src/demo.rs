@@ -86,6 +86,145 @@ pub fn seed_demo(db: &HubDb) -> Result<(), String> {
             }
         }
     }
+    seed_demo_quota(db, now)?;
+    Ok(())
+}
+
+/// 合成 Codex 订阅额度：共享账号跨两节点、独立账号仅每周窗口，并包含正常/提前重置。
+fn seed_demo_quota(db: &HubDb, now: DateTime<Utc>) -> Result<(), String> {
+    let shared = metria_core::privacy::hash_codex_account_id("demo-account-shared")
+        .as_str()
+        .to_string();
+    let other = metria_core::privacy::hash_codex_account_id("demo-account-other")
+        .as_str()
+        .to_string();
+    let reset_5h_previous = now - chrono::Duration::hours(2);
+    let reset_5h_current = now + chrono::Duration::hours(4);
+    let reset_week = now + chrono::Duration::days(3);
+    let reset_other_previous = now + chrono::Duration::days(2);
+    let reset_other_current = now + chrono::Duration::days(6);
+
+    let points = [
+        // 共享账号：5 小时窗口完成一次到达 reset 时间的正常周期切换。
+        (
+            "demo-node-01",
+            &shared,
+            "plus",
+            "codex",
+            300,
+            2_000,
+            reset_5h_previous,
+            now - chrono::Duration::hours(6),
+        ),
+        (
+            "demo-node-01",
+            &shared,
+            "plus",
+            "codex",
+            300,
+            6_500,
+            reset_5h_previous,
+            now - chrono::Duration::hours(3),
+        ),
+        (
+            "demo-node-01",
+            &shared,
+            "plus",
+            "codex",
+            300,
+            500,
+            reset_5h_current,
+            now - chrono::Duration::hours(1),
+        ),
+        (
+            "demo-node-02",
+            &shared,
+            "plus",
+            "codex",
+            300,
+            1_800,
+            reset_5h_current,
+            now - chrono::Duration::minutes(10),
+        ),
+        (
+            "demo-node-01",
+            &shared,
+            "plus",
+            "codex",
+            10_080,
+            3_000,
+            reset_week,
+            now - chrono::Duration::hours(6),
+        ),
+        (
+            "demo-node-02",
+            &shared,
+            "plus",
+            "codex",
+            10_080,
+            4_000,
+            reset_week,
+            now - chrono::Duration::hours(1),
+        ),
+        (
+            "demo-node-02",
+            &shared,
+            "plus",
+            "codex",
+            10_080,
+            4_500,
+            reset_week,
+            now - chrono::Duration::minutes(10),
+        ),
+        // 独立账号：仅每周窗口，重置时间提前，体现 reset 变化但不声称重置卡归因。
+        (
+            "demo-node-03",
+            &other,
+            "pro",
+            "codex",
+            10_080,
+            6_000,
+            reset_other_previous,
+            now - chrono::Duration::hours(4),
+        ),
+        (
+            "demo-node-03",
+            &other,
+            "pro",
+            "codex",
+            10_080,
+            1_200,
+            reset_other_current,
+            now - chrono::Duration::hours(1),
+        ),
+        (
+            "demo-node-03",
+            &other,
+            "pro",
+            "codex",
+            10_080,
+            1_800,
+            reset_other_current,
+            now - chrono::Duration::minutes(10),
+        ),
+    ];
+
+    for (node, account, plan, limit, window, used_bp, resets_at, observed_at) in points {
+        let payload = json!({
+            "client_id": "codex",
+            "account_key": account,
+            "node_id": node,
+            "source_id": format!("demo-quota-source-{node}"),
+            "limit_id": limit,
+            "plan_type": plan,
+            "window_minutes": window,
+            "used_percent_bp": used_bp,
+            "resets_at": resets_at.to_rfc3339(),
+            "observed_at": observed_at.to_rfc3339(),
+        });
+        db.upsert_quota_snapshot(&payload)
+            .map_err(|e| format!("demo 额度写入失败: {e}"))?;
+    }
     Ok(())
 }
 

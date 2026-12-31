@@ -319,6 +319,25 @@ pub fn normalize_batch(
         });
     }
 
+    // 额度快照是独立观测数据，不随会话正文内容模式裁剪。
+    for q in &batch.quota_snapshots {
+        // `QuotaSnapshot.event_id` 表示稳定状态，不含观测时间；Spool 的
+        // pending_events.event_id 是本地待上传行主键，必须区分同一状态的
+        // 后续观测，否则 Pull/离线补传会静默丢掉新鲜度。把节点和观测时间
+        // 放进 envelope ID，payload 中仍保留稳定的状态 ID。
+        let envelope_id = EventId::from_content(&format!(
+            "quota-observation:{}:{}:{}",
+            q.event_id.as_str(),
+            q.node_id,
+            q.observed_at.to_rfc3339()
+        ));
+        out.push(PendingEvent {
+            event_id: envelope_id.as_str().to_string(),
+            kind: "quota".into(),
+            payload: serde_json::to_value(q).unwrap_or_default(),
+        });
+    }
+
     // source_id 附注（用于 hub 关联；payload 内已有）
     let _ = source_id;
 
@@ -378,6 +397,8 @@ mod tests {
     use super::{clear_legacy_traffic_fields, normalize_batch};
     use metria_adapter_api::{DiscoveryContext, ScanIdentity, SourceAdapter};
     use metria_core::config::ContentMode;
+    use metria_core::model::{EventId, QuotaSnapshot, QUOTA_SCHEMA_VERSION};
+    use metria_core::privacy::hash_codex_account_id;
     use metria_pricing::PricingEngine;
     use serde_json::json;
 
@@ -462,5 +483,140 @@ mod tests {
         ] {
             assert!(payload[key].is_null(), "{key} must be null");
         }
+    }
+
+    #[test]
+    fn quota_events_upload_in_all_content_modes_and_keep_stable_payload_id() {
+        let observed_at = chrono::DateTime::parse_from_rfc3339("2026-12-31T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let resets_at = chrono::DateTime::parse_from_rfc3339("2026-12-31T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let snapshot = QuotaSnapshot {
+            schema_version: QUOTA_SCHEMA_VERSION,
+            event_id: EventId::from_content("pending"),
+            client_id: "codex".into(),
+            account_key: hash_codex_account_id("acct-synthetic-scanner"),
+            node_id: "test-node".into(),
+            source_id: "src-quota".into(),
+            limit_id: "codex".into(),
+            plan_type: Some("plus".into()),
+            window_minutes: 300,
+            used_percent_bp: 1350,
+            resets_at: Some(resets_at),
+            observed_at,
+        }
+        .finalize()
+        .unwrap();
+        let event_id = snapshot.event_id.as_str().to_string();
+        let mut batch = metria_adapter_api::types::ScanBatch::default();
+        batch.quota_snapshots.push(snapshot);
+        let pricing = PricingEngine::new();
+
+        for mode in [ContentMode::None, ContentMode::Metadata, ContentMode::Full] {
+            let events = normalize_batch(&batch, mode, &pricing, "src");
+            let quota: Vec<_> = events.iter().filter(|e| e.kind == "quota").collect();
+            assert_eq!(quota.len(), 1, "quota 不受 {mode:?} 内容模式影响");
+            assert_eq!(
+                quota[0].payload["event_id"].as_str(),
+                Some(event_id.as_str())
+            );
+            assert_ne!(
+                quota[0].event_id, event_id,
+                "待上传 envelope ID 必须与稳定状态 ID 区分"
+            );
+            assert_eq!(quota[0].payload["window_minutes"], 300);
+            assert_eq!(quota[0].payload["used_percent_bp"], 1350);
+            assert!(!quota[0]
+                .payload
+                .to_string()
+                .contains("acct-synthetic-scanner"));
+            let upload = metria_protocol::UploadBatch {
+                schema_version: metria_protocol::limits::SCHEMA_VERSION,
+                batch_id: "batch-quota-test".into(),
+                node_id: "test-node".into(),
+                collector_id: "test-collector".into(),
+                agent_version: "test".into(),
+                events: vec![metria_protocol::BatchEvent {
+                    kind: "quota".into(),
+                    event_id: quota[0].event_id.clone(),
+                    payload: quota[0].payload.clone(),
+                }],
+            };
+            assert!(metria_protocol::validate_batch(&upload).is_ok());
+        }
+
+        let first = normalize_batch(&batch, ContentMode::None, &pricing, "src");
+        let first_id = first
+            .iter()
+            .find(|e| e.kind == "quota")
+            .unwrap()
+            .event_id
+            .clone();
+        let again = normalize_batch(&batch, ContentMode::None, &pricing, "src");
+        assert_eq!(
+            again.iter().find(|e| e.kind == "quota").unwrap().event_id,
+            first_id,
+            "同一观测重扫时 envelope ID 必须幂等"
+        );
+    }
+
+    #[test]
+    fn quota_same_state_later_observation_stays_distinct_in_spool() {
+        use crate::spool::Spool;
+
+        let ts = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let resets_at = ts("2026-12-31T15:00:00Z");
+        let snapshot = |observed_at, node_id: &str| {
+            QuotaSnapshot {
+                schema_version: QUOTA_SCHEMA_VERSION,
+                event_id: EventId::from_content("pending"),
+                client_id: "codex".into(),
+                account_key: hash_codex_account_id("acct-synthetic-spool"),
+                node_id: node_id.into(),
+                source_id: "src-quota".into(),
+                limit_id: "codex".into(),
+                plan_type: Some("plus".into()),
+                window_minutes: 300,
+                used_percent_bp: 1350,
+                resets_at: Some(resets_at),
+                observed_at,
+            }
+            .finalize()
+            .unwrap()
+        };
+        let batch = metria_adapter_api::types::ScanBatch {
+            quota_snapshots: vec![
+                snapshot(ts("2026-12-31T10:00:00Z"), "node-a"),
+                snapshot(ts("2026-12-31T10:05:00Z"), "node-a"),
+            ],
+            ..Default::default()
+        };
+        let pricing = PricingEngine::new();
+        let events = normalize_batch(&batch, ContentMode::Metadata, &pricing, "src");
+        let quota: Vec<_> = events.iter().filter(|e| e.kind == "quota").collect();
+        assert_eq!(quota.len(), 2);
+        assert_eq!(quota[0].payload["event_id"], quota[1].payload["event_id"]);
+        assert_ne!(quota[0].event_id, quota[1].event_id);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spool = Spool::open(&dir.path().join("spool.db"), 100, 1_000_000).unwrap();
+        assert!(spool.insert_batch(&events, &[]).unwrap());
+        assert_eq!(
+            spool.pending_count(),
+            2,
+            "同一状态但更晚观测的 quota 事件不能被 Spool 主键吞掉"
+        );
+        let (_, pulled) = spool.collect_batch(10, 1_000_000).unwrap().unwrap();
+        assert_eq!(pulled.len(), 2, "Pull 批次必须同时带出两次观测");
+
+        let replay = normalize_batch(&batch, ContentMode::Metadata, &pricing, "src");
+        assert!(spool.insert_batch(&replay, &[]).unwrap());
+        assert_eq!(spool.pending_count(), 2, "完全相同的观测重放应幂等");
     }
 }

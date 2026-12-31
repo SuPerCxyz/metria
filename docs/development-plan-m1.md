@@ -71,6 +71,7 @@
 | 总览长尾诊断与采集执行隔离（OpenSpec `optimize-hub-page-performance` §8.1–8.6） | 同快照首个 30 天总览在 lstable 隔离 XFS/NFS 为 0.817s/3.668s，重复为 0.415s/0.351s。持有写连接锁的双 worker 试验，两种 Collector 鉴权下健康请求从 502/505ms 超时恢复为 1.41/1.20ms HTTP 200。候选 28 对 14/30 天业务响应一致。CI 镜像 `19cf0dcc` 已部署，schema 29，观察到 89 条调用和 89 条用量写入。生产 14 天单发仍出现 32.674s，活动统计耗时 22.621s，紧接的同页六请求为 54–152ms。30 天单发首字节超时，继续查活动分项和断连诊断。 | 2026-11-28 |
 | 总览活动会话查询与断连诊断（OpenSpec `optimize-hub-page-performance` §8.7） | 同一 schema 29 快照上，无筛 14/30 天的会话统计读调用由 1,020/1,184 降至 49/220。32 对 14/30 天业务响应一致，包含并发与 Client、模型筛选。归档口径、取消等待后写日志和实际阶段字段通过验证。独立复审、426 项 Rust 测试、99 项 Web 测试及构建、Docker 和 Compose 均已通过，Web 缺少独立 typecheck 脚本。副本端到端时延有波动，生产结果见 §8.7。 | 2026-11-28 |
 | 总览按需查询与采集并发（OpenSpec `optimize-hub-page-performance` §11） | 迁移 030 增加窗口和定价索引，读池跳过忙连接，采集事务失败可重试。11 月 28 日备份的本地副本上，54 对 API 结果一致。三轮按 Agent 工具筛选总览的当日、7 天、30 天中位耗时分别从 1,417、1,602、1,931 ms 降至 25、91、989 ms。30 天筛选仍超 300 ms，部分并发读取量有波动。未部署，Web 缺少独立 typecheck 脚本。 | 2026-12-17 |
+| Codex GPT 订阅额度监控（OpenSpec `codex-subscription-quota`） | ✅ 实现与门禁通过。零侵入读取 rollout `token_count.rate_limits`，按哈希账号合并跨节点快照；总览展示已识别账号当前额度与下次重置，新增 `/quota` 详情页、5 小时/周窗口历史图、正常/提前重置和异常状态；Web 空账号时总览隐藏。Web 118 项、Rust workspace 全测试、Clippy、fmt、Web 构建、Hub Docker 构建与 Compose 校验通过；本地隔离 Push/Pull Agent e2e 通过，Agent RSS 15.7 MiB，未发现原始账号泄露。 | 2026-12-31 |
 
 ### Agent 轮询扫描 I/O 与内存优化记录（2026-09-21）
 

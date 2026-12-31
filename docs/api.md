@@ -55,6 +55,8 @@
 | GET | `/sessions/{id}/calls` `/tools` `/timeline` `/subagents` | 会话明细；前三者支持 `limit`/`cursor` 分页 |
 | GET | `/sessions/{id}/stats` | 会话全量统计与小时/日趋势（不受明细分页影响） |
 | GET | `/data-quality` | 数据来源分布与解析告警 |
+| GET | `/quota/accounts` | Codex GPT 订阅账号级当前额度与上报节点数；仅返回已识别且有有效窗口的账号 |
+| GET | `/quota/accounts/{id}/history` | 单账号单窗口历史、周期和重置标记；`id` 为 64 位哈希账号键 |
 | GET | `/system/info` | 当前内容保存模式、时区和数据保留状态（只读） |
 | GET | `/export` | 导出（JSON/NDJSON/CSV） |
 
@@ -96,6 +98,45 @@
 ```
 
 统计基于会话全量明细；`duration_ms` 保留为该桶的时长总和（兼容旧客户端），`avg_duration_ms` 为单次调用的平均时长，`duration_samples` 为有效时长样本数。无费用/时长样本时对应字段为 `null`，不按 0 伪造。
+
+### Codex 订阅额度
+
+额度接口只返回 Hub 从 Codex rollout 快照收到的 GPT 订阅数据，不调用 Codex app-server 或 OpenAI API，也不暴露原始账号标识、邮箱或令牌。同一账号跨节点按最新观测合并，不累加百分比；不同账号分别列出。没有账号作用域、未知限额桶或没有有效窗口的数据不会生成账号记录。
+
+`GET /quota/accounts` 返回：
+
+```json
+{
+  "server_time": "2026-12-31T10:00:00+00:00",
+  "accounts": [{
+    "id": "<64 位账号哈希>",
+    "client_id": "codex",
+    "plan_type": "plus",
+    "first_observed_at": "2026-12-30T10:00:00+00:00",
+    "last_observed_at": "2026-12-31T09:50:00+00:00",
+    "reporting_node_count": 2,
+    "windows": [{
+      "limit_id": "codex",
+      "window_minutes": 300,
+      "used_percent_bp": 1800,
+      "resets_at": "2026-12-31T14:00:00+00:00",
+      "observed_at": "2026-12-31T09:50:00+00:00",
+      "latest_node_id": "node-a"
+    }]
+  }]
+}
+```
+
+- `window_minutes` 是服务端实际报告的窗口长度（如 300、10080），缺失窗口不补 0；`resets_at`、`plan_type` 可为 `null`。
+- `used_percent_bp` 是 0–10000 的 basis point 整数（1800 表示 18%）。
+- 查询结果不受全局节点筛选影响；账号级值来自账号的替代观测者，`reporting_node_count` 只表示有多少节点上报过该账号。
+
+`GET /quota/accounts/{id}/history?limit_id=codex&window_minutes=300&days=30`：
+
+- `days` 取 1–90，默认 30；无效 `id`/参数返回 400，未知账号或窗口返回 404。
+- 返回 `account`、`reporting_nodes`（含节点名与最近观测时间）、按时间升序的 `points`（`observed_at`、`used_percent_bp`、`resets_at`、`period_id`、`node_id`）和 `resets`（`at`、`kind`、`from_resets_at`、`to_resets_at`）。
+- 重置标记按 `resets_at` 周期推导：不早于前一周期重置时间（允许 5 分钟时钟偏差）为 `scheduled`，更早为 `early`，缺重置时间为 `unknown`。`early` 只表示观测到提前变化，不声称由重置卡触发。
+- 同一周期的状态变化不产生重置；重复状态不新增历史点，但会刷新账号和节点的最近观测时间。
 
 ## 用量报告设置
 
@@ -150,8 +191,8 @@
 
 ## SSE
 
-`GET /stream`：推送 `usage.created / call.updated / session.updated / rollup.updated`；
-30 秒心跳 ping。前端据此 invalidate 对应查询（增量刷新，不整站刷新）。
+`GET /stream`：推送 `usage.created / call.updated / session.updated / quota.updated / rollup.updated`；
+30 秒心跳 ping。当前 Web 不建立浏览器 SSE 连接，查询通过页面刷新与短期缓存重新获取。
 
 ## 运行时观测
 

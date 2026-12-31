@@ -19,6 +19,7 @@ use serde_json::Value;
 use crate::config::HubConfig;
 
 pub mod pricing;
+pub mod quota;
 pub mod traffic;
 
 /// 只读连接池：轮转起点，跳过忙连接。
@@ -1141,6 +1142,11 @@ impl HubDb {
     pub fn delete_node(&self, node_id: &str) -> Result<bool, StorageError> {
         let c = self.conn();
         let tx = c.unchecked_transaction().map_err(StorageError::from)?;
+        tx.execute(
+            "DELETE FROM quota_reporting_nodes WHERE node_id = ?1",
+            params![node_id],
+        )
+        .map_err(StorageError::from)?;
         tx.execute(
             "DELETE FROM source_errors WHERE source_id IN (SELECT id FROM sources WHERE node_id = ?1)",
             params![node_id],
