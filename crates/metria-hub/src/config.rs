@@ -90,20 +90,6 @@ fn parse_disable_password_login(v: Option<String>) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn disable_password_login_defaults_to_true_and_honors_explicit_false() {
-        assert!(parse_disable_password_login(None));
-        assert!(parse_disable_password_login(Some("true".into())));
-        assert!(parse_disable_password_login(Some("1".into())));
-        assert!(!parse_disable_password_login(Some("false".into())));
-        assert!(!parse_disable_password_login(Some("0".into())));
-    }
-}
-
 /// Hub 配置。
 #[derive(Debug, Clone)]
 pub struct HubConfig {
@@ -198,5 +184,19 @@ impl HubConfig {
                     message: "当前仅支持 sqlite:// 协议".to_string(),
                 })?;
         Ok(PathBuf::from(rest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disable_password_login_defaults_to_true_and_honors_explicit_false() {
+        assert!(parse_disable_password_login(None));
+        assert!(parse_disable_password_login(Some("true".into())));
+        assert!(parse_disable_password_login(Some("1".into())));
+        assert!(!parse_disable_password_login(Some("false".into())));
+        assert!(!parse_disable_password_login(Some("0".into())));
     }
 }

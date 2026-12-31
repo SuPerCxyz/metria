@@ -4036,7 +4036,7 @@ pub(crate) async fn usage_performance(
 /// 合并得出，响应以 `quantile_approx` 标注，界面据此显示「近似」而不是当成精确值。
 fn performance_json(acc: &crate::perfrollup::PerfHour) -> serde_json::Value {
     let total = acc.call_count;
-    let coverage = |count: u64| (total > 0).then(|| count as f64 / total as f64);
+    let coverage = |count: u64| (total > 0).then_some(count as f64 / total as f64);
     let observed = |index: usize| -> (serde_json::Value, u64) {
         match acc.observed_bytes.get(index) {
             Some((bytes, count)) if *count > 0 => (serde_json::json!(bytes), *count),
@@ -4054,8 +4054,8 @@ fn performance_json(acc: &crate::perfrollup::PerfHour) -> serde_json::Value {
         "reliability": {
             "success_count": acc.success,
             "error_count": acc.errors,
-            "success_rate": (total > 0).then(|| acc.success as f64 / total as f64),
-            "error_rate": (total > 0).then(|| acc.errors as f64 / total as f64),
+            "success_rate": (total > 0).then_some(acc.success as f64 / total as f64),
+            "error_rate": (total > 0).then_some(acc.errors as f64 / total as f64),
         },
         "first_byte": {
             "count": acc.first_byte.count,
